@@ -34,6 +34,41 @@ LABELS_DB = _REPO / "training" / "data" / "canonical" / "labels_train_clean.db"
 POLICY_DIR = _REPO / "training" / "data" / "teacher_dataset_good" / "policies"
 OUT = _REPO / "training" / "data" / "policy_head" / "policy_targets_v1.npz"
 
+# The NNUE accumulator is SIDE-TO-MOVE CANONICAL: for turn 1 the engine reads
+# np_acc1 with NET_MIRC-mirrored pawn squares, so `hidden` always shows the board
+# from the mover's view. Teacher move codes are ABSOLUTE, though -- wall slots are
+# real board squares and PAWN_NORTH is north on the real board.
+#
+# Left unfixed, a turn-1 position hands the head a canonical `hidden` and asks it
+# for an absolute code. `hidden` carries no signal for WHICH player is moving, so
+# the head cannot separate the two cases; it learns a blend of "north" and "south"
+# for identical inputs, destroying the signal on half the dataset while the loss
+# curve still looks perfectly reasonable.
+#
+# So mirror the codes for turn 1, exactly as the accumulator already mirrors its
+# input. Both sides then live in one frame and one weight vector per code stays
+# learnable. The engine must apply the same mirror at lookup time.
+NET_MIRS = [(7 - i // 8) * 8 + (7 - i % 8) for i in range(64)]
+
+# 180-degree rotation of the pawn directions (both axes flip).
+_DIR_MIRROR = {
+    128: 129, 129: 128,   # N  <-> S
+    130: 131, 131: 130,   # E  <-> W
+    132: 135, 135: 132,   # NE <-> SW
+    133: 134, 134: 133,   # NW <-> SE
+}
+
+
+def canonical_code(code: int, stm: int) -> int:
+    """Move code in the mover's frame, matching the accumulator's perspective."""
+    if stm == 0:
+        return code
+    if code < 64:
+        return NET_MIRS[code]            # horizontal wall slot
+    if code < 128:
+        return 64 + NET_MIRS[code - 64]  # vertical wall slot
+    return _DIR_MIRROR[code]
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -46,9 +81,13 @@ def main() -> int:
     con = sqlite3.connect(f"file:{args.labels_db.as_posix()}?mode=ro", uri=True)
     # One row per position: a position can carry several labels pointing at the
     # same policy record, and the policy is a property of the position.
-    q = ("SELECT position_key, policy_record_id FROM teacher_labels"
-         " WHERE has_policy=1 AND policy_record_id IS NOT NULL"
-         " GROUP BY position_key")
+    # side_to_move comes from teacher_positions: the codes must be mirrored into
+    # the mover's frame to match the accumulator (see canonical_code).
+    q = ("SELECT l.position_key, l.policy_record_id, p.side_to_move"
+         " FROM teacher_labels l JOIN teacher_positions p"
+         "   ON p.position_key = l.position_key"
+         " WHERE l.has_policy=1 AND l.policy_record_id IS NOT NULL"
+         " GROUP BY l.position_key")
     if args.limit:
         q += f" LIMIT {args.limit}"
     rows = con.execute(q).fetchall()
@@ -66,7 +105,8 @@ def main() -> int:
     probs: list[np.ndarray] = []
     skipped_range = skipped_empty = 0
 
-    for i, (pkey, rid) in enumerate(rows):
+    stms: list[int] = []
+    for i, (pkey, rid, stm) in enumerate(rows):
         if rid is None or rid < 0 or rid >= n_records:
             skipped_range += 1
             continue
@@ -81,7 +121,10 @@ def main() -> int:
             continue
         p /= s  # u16 quantisation leaves the stored sum a hair off 1.0
         keys.append(pkey if isinstance(pkey, (bytes, bytearray)) else bytes(pkey))
-        codes.append(np.asarray(enc.move_codes, dtype=np.uint8))
+        side = int(stm or 0)
+        stms.append(side)
+        codes.append(np.asarray(
+            [canonical_code(int(c), side) for c in enc.move_codes], dtype=np.uint8))
         probs.append(p)
         offsets.append(offsets[-1] + len(enc.move_codes))
         if (i + 1) % 200_000 == 0:
@@ -100,6 +143,10 @@ def main() -> int:
         offsets=np.asarray(offsets, dtype=np.int64),
         move_codes=np.concatenate(codes),
         probs=np.concatenate(probs),
+        # Kept so the mirror can be audited/undone; codes above are ALREADY in
+        # the mover's frame and need no further transform at training time.
+        side_to_move=np.asarray(stms, dtype=np.uint8),
+        codes_are_canonical=np.asarray([1], dtype=np.uint8),
     )
     n_moves = offsets[-1]
     print(f"wrote {args.out}")
