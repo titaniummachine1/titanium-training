@@ -265,11 +265,13 @@ def main() -> int:
     vl, vt1, vrank = evaluate(va)
     print(f"BEST val {vl:.4f}  top1 {vt1*100:.1f}%  mean_rank {vrank:.2f}")
 
-    ckpt = args.out_dir / "policy_head_h%d.pt" % h
+    # `/` and `%` share precedence and bind left-to-right, so the format must be
+    # parenthesised or Python evaluates (out_dir / "...") % h and raises.
+    ckpt = args.out_dir / f"policy_head_h{h}.pt"
     torch.save({"w": head.w.detach(), "b": head.b.detach(), "h": h,
                 "n_codes": N_CODES, "val_loss": vl, "top1": vt1,
                 "mean_rank": vrank}, ckpt)
-    blob = args.out_dir / "policy_head_h%d.bin" % h
+    blob = args.out_dir / f"policy_head_h{h}.bin"
     vals = head.w.detach().reshape(-1).tolist() + head.b.detach().tolist()
     blob.write_bytes(struct.pack("<QQ", h, N_CODES) + struct.pack(f"<{len(vals)}f", *vals))
     (args.out_dir / "policy_head_metrics.json").write_text(json.dumps(
