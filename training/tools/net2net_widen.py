@@ -27,12 +27,13 @@ import torch
 _TRAINING = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TRAINING))
 
-# Field order matches HalfPW.__init__ / halfpw.py Net.load() exactly.
-_RAW_ORDER = [
-    "ws", "b1", "w2", "w1c", "po", "px",
-    "route_me", "route_opp", "route_near_me", "route_near_opp",
-    "route_contested", "cat_heat",
-]
+# Field order matches HalfPW.__init__ / halfpw.py Net.load() exactly. The plane
+# tail is imported rather than hardcoded: it was last spelled out as a literal
+# ending in "cat_heat", which stopped existing when CATv5 replaced the single
+# heat plane with five, so widening died with KeyError on any current blob.
+from titanium_training.models.field_planes import WEIGHT_PLANE_ORDER  # noqa: E402
+
+_RAW_ORDER = ["ws", "b1", "w2", "w1c", "po", "px", *WEIGHT_PLANE_ORDER]
 
 
 def export_raw_bin(state: dict, out_path: Path) -> None:
