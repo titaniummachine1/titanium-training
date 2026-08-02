@@ -197,6 +197,7 @@ async function encodePositions(encoders, positions) {
         const encRes = await enc.request({
           id: String(id),
           moves: position.moves || [],
+          state: position.state,
         });
         if (!encRes.ok) {
           rejected.push({ id, error: String(encRes.error || 'encode failed') });
@@ -214,6 +215,7 @@ async function encodePositions(encoders, positions) {
           side: encRes.side,
           ply: encRes.ply,
           moves: position.moves || [],
+          state: position.state,
         };
       } catch (err) {
         rejected.push({ id, error: String(err?.message || err) });
