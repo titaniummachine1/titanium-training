@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Train the accumulator policy head: move ordering / LMR attention, replacing CAT.
+
+Architecture. The head is a LINEAR PROBE on the value net's hidden layer:
+
+    logit[code] = W[code] . clamp(hidden, 0, 1) + b[code]      code in 0..135
+
+`hidden` is what `evaluate` already computes at every node, before move ordering
+runs, so the accumulator is free and only the per-move dot products cost
+anything. The accumulator is FROZEN on purpose: eval stays bit-identical, so a
+match measures move ordering alone rather than a silently altered evaluation.
+Because it is frozen, `hidden` is precomputed once for every row instead of
+being recomputed each epoch -- the training loop then only touches a
+136 x h matrix.
+
+Targets are the teacher sidecar's MCTS visit distributions, already normalised
+over legal moves only. Loss is soft cross-entropy over exactly the moves each
+position lists, never over all 136 codes, so the head is never asked to score
+a move that was not legal.
+
+Anti-overfitting / anti-forgetting:
+  * split by GAME, reusing the feature cache's own train/val indices
+    (split_algorithm = game_id_whole_game_...). Positions inside one game are
+    highly correlated, so a positional split leaks val into train and reports a
+    val loss that flatters the model.
+  * weight decay, cosine LR decay with warmup, early stopping on val loss,
+    keeping the best checkpoint rather than the last.
+  * reports MEAN RANK OF THE TEACHER'S BEST MOVE alongside loss. That is the
+    number that predicts alpha-beta node counts: cost is driven by how far down
+    the list the best move sits, not by how sharp the distribution is.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import struct
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+_REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(_REPO / "training"))
+
+N_CODES = 136  # 0..127 wall square+orientation, 128..135 pawn direction
+FV_LEN = 952
+WALL_MASK_SLICE = (11, 139)
+IDX_BUCKET, IDX_PAWN_ME, IDX_PAWN_OPP = 949, 950, 951
+
+
+class PolicyHead(nn.Module):
+    """One weight vector per move code, scoring the shared hidden layer."""
+
+    def __init__(self, hidden: int, n_codes: int = N_CODES) -> None:
+        super().__init__()
+        self.w = nn.Parameter(torch.empty(n_codes, hidden))
+        self.b = nn.Parameter(torch.zeros(n_codes))
+        nn.init.normal_(self.w, std=0.01)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        return hidden @ self.w.t() + self.b
+
+
+def masked_soft_ce(logits, codes, probs, mask):
+    """Soft cross-entropy over each row's listed moves only.
+
+    Padding entries are pushed to -inf before the softmax so they cannot take
+    probability mass away from real legal moves.
+    """
+    picked = torch.gather(logits, 1, codes.long())
+    picked = picked.masked_fill(~mask, float("-inf"))
+    logp = picked - torch.logsumexp(picked, dim=1, keepdim=True)
+    logp = torch.where(mask, logp, torch.zeros_like(logp))
+    return -(probs * logp).sum(dim=1).mean()
+
+
+@torch.no_grad()
+def ordering_metrics(logits, codes, probs, mask):
+    """(top-1 agreement, mean rank of the teacher's best move, 1-based)."""
+    picked = torch.gather(logits, 1, codes.long()).masked_fill(~mask, float("-inf"))
+    best = probs.masked_fill(~mask, -1.0).argmax(dim=1)
+    top1 = (best == picked.argmax(dim=1)).float().mean().item()
+    best_score = torch.gather(picked, 1, best.unsqueeze(1))
+    rank = ((picked > best_score) & mask).sum(dim=1).float() + 1.0
+    return top1, rank.mean().item()
+
+
+def keyview(a: np.ndarray) -> np.ndarray:
+    """View an (N, 16) uint8 key array as N opaque scalars for fast joins."""
+    a = np.ascontiguousarray(a.astype(np.uint8))
+    return a.view(np.dtype((np.void, a.shape[1]))).ravel()
+
+
+def build_pack(targets_npz, keep_target_idx, max_moves):
+    """Pad the ragged CSR targets into (codes, probs, mask) for the kept rows."""
+    off = targets_npz["offsets"]
+    mc = targets_npz["move_codes"]
+    pr = targets_npz["probs"]
+    n = len(keep_target_idx)
+    codes = np.zeros((n, max_moves), dtype=np.uint8)
+    probs = np.zeros((n, max_moves), dtype=np.float32)
+    mask = np.zeros((n, max_moves), dtype=bool)
+    for i, t in enumerate(keep_target_idx):
+        s, e = off[t], off[t + 1]
+        k = min(e - s, max_moves)
+        codes[i, :k] = mc[s:s + k]
+        probs[i, :k] = pr[s:s + k]
+        mask[i, :k] = True
+        tot = probs[i, :k].sum()
+        if tot > 0:
+            probs[i, :k] /= tot  # renormalise if truncated by max_moves
+    return codes, probs, mask
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--cache-dir", type=Path, default=_REPO / "training/data/feature_cache_h64")
+    ap.add_argument("--targets", type=Path,
+                    default=_REPO / "training/data/policy_head/policy_targets_v1.npz")
+    ap.add_argument("--weights", type=Path,
+                    default=_REPO / "training/runs/h64_policy/net_weights_h64.bin")
+    ap.add_argument("--out-dir", type=Path, default=_REPO / "training/runs/h64_policy")
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--batch", type=int, default=8192)
+    ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--warmup", type=int, default=200)
+    ap.add_argument("--patience", type=int, default=5)
+    ap.add_argument("--max-moves", type=int, default=64)
+    ap.add_argument("--seed", type=int, default=20260802)
+    ap.add_argument("--max-rows", type=int, default=0)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    torch.set_num_threads(1)  # measured optimum on this box
+
+    print("accumulator FROZEN -- only the policy head trains, so eval stays "
+          "bit-identical and a match measures ordering alone.", flush=True)
+
+    # ---- load the value net and its hidden width -------------------------
+    from titanium_training.training.trainer import HalfPW, read_net_h
+    h = read_net_h(args.weights)
+    net = HalfPW(str(args.weights))
+    net.eval()
+    for p in net.parameters():
+        p.requires_grad_(False)
+    print(f"value net h={h} from {args.weights.name}", flush=True)
+
+    # ---- join policy targets to cache rows -------------------------------
+    row_keys = np.load(args.cache_dir / "row_position_keys.npy")
+    tgt = np.load(args.targets)
+    rv, tv = keyview(row_keys), keyview(tgt["position_keys"])
+    order = np.argsort(rv)
+    pos = np.clip(np.searchsorted(rv[order], tv), 0, len(order) - 1)
+    cand = order[pos]
+    hit = rv[cand] == tv
+    rows = cand[hit]
+    tidx = np.flatnonzero(hit)
+    print(f"joined {len(rows):,}/{len(tv):,} policy rows to cache rows", flush=True)
+    if len(rows) == 0:
+        raise SystemExit("no rows joined -- cache and targets disagree on keys")
+
+    # ---- game-based split, reusing the cache's own indices ---------------
+    val_rows = set(np.load(args.cache_dir / "val_indices.npy").tolist())
+    is_val = np.fromiter((int(r) in val_rows for r in rows), dtype=bool, count=len(rows))
+    print(f"split by game: train {(~is_val).sum():,}  val {is_val.sum():,}", flush=True)
+
+    if args.max_rows:
+        keep = np.zeros(len(rows), dtype=bool)
+        keep[:args.max_rows] = True
+        rows, tidx, is_val = rows[keep], tidx[keep], is_val[keep]
+
+    # ---- precompute hidden once (accumulator is frozen) ------------------
+    data = np.memmap(args.cache_dir / "positions.bin", dtype=np.float32, mode="r")
+    data = data.reshape(-1, FV_LEN)
+    t0 = time.time()
+    hid = torch.empty(len(rows), h, dtype=torch.float32)
+    CH = 16384
+    for i in range(0, len(rows), CH):
+        sel = rows[i:i + CH]
+        fv = np.asarray(data[sel])
+        b = {
+            "wall_mask": torch.from_numpy(fv[:, WALL_MASK_SLICE[0]:WALL_MASK_SLICE[1]].copy()),
+            "bucket": torch.from_numpy(fv[:, IDX_BUCKET].astype(np.int64)),
+            "pawn_me": torch.from_numpy(fv[:, IDX_PAWN_ME].astype(np.int64)),
+            "pawn_opp": torch.from_numpy(fv[:, IDX_PAWN_OPP].astype(np.int64)),
+        }
+        with torch.no_grad():
+            hid[i:i + len(sel)] = net.hidden_features(b)
+        if i % (CH * 20) == 0:
+            print(f"  hidden {i:,}/{len(rows):,}", flush=True)
+    print(f"hidden precomputed in {time.time()-t0:.0f}s -> {tuple(hid.shape)}", flush=True)
+
+    codes_np, probs_np, mask_np = build_pack(tgt, tidx, args.max_moves)
+    codes = torch.from_numpy(codes_np)
+    probs = torch.from_numpy(probs_np)
+    mask = torch.from_numpy(mask_np)
+
+    tr = np.flatnonzero(~is_val)
+    va = np.flatnonzero(is_val)
+    if len(va) == 0:
+        raise SystemExit("empty validation split -- refusing to train blind")
+
+    head = PolicyHead(h)
+    opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    steps_per_epoch = max(1, math.ceil(len(tr) / args.batch))
+    total_steps = steps_per_epoch * args.epochs
+
+    def lr_at(step: int) -> float:
+        if step < args.warmup:
+            return args.lr * step / max(1, args.warmup)
+        p = (step - args.warmup) / max(1, total_steps - args.warmup)
+        return args.lr * 0.5 * (1 + math.cos(math.pi * min(1.0, p)))
+
+    @torch.no_grad()
+    def evaluate(idx):
+        head.eval()
+        tot = n = 0.0
+        t1s, ranks = [], []
+        for i in range(0, len(idx), args.batch):
+            s = idx[i:i + args.batch]
+            lg = head(hid[s])
+            tot += masked_soft_ce(lg, codes[s], probs[s], mask[s]).item() * len(s)
+            n += len(s)
+            a, b_ = ordering_metrics(lg, codes[s], probs[s], mask[s])
+            t1s.append(a * len(s)); ranks.append(b_ * len(s))
+        head.train()
+        return tot / n, sum(t1s) / n, sum(ranks) / n
+
+    best = float("inf"); best_state = None; bad = 0; step = 0
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    for ep in range(args.epochs):
+        perm = np.random.permutation(tr)
+        run = cnt = 0.0
+        for i in range(0, len(perm), args.batch):
+            s = perm[i:i + args.batch]
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            lg = head(hid[s])
+            loss = masked_soft_ce(lg, codes[s], probs[s], mask[s])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+            opt.step()
+            run += loss.item() * len(s); cnt += len(s); step += 1
+        vl, vt1, vrank = evaluate(va)
+        print(f"epoch {ep+1:>3}  train {run/cnt:.4f}  val {vl:.4f}  "
+              f"top1 {vt1*100:.1f}%  mean_rank {vrank:.2f}", flush=True)
+        if vl < best - 1e-5:
+            best = vl; bad = 0
+            best_state = {k: v.detach().clone() for k, v in head.state_dict().items()}
+        else:
+            bad += 1
+            if bad >= args.patience:
+                print(f"early stop at epoch {ep+1} (no val gain in {bad})", flush=True)
+                break
+
+    if best_state is not None:
+        head.load_state_dict(best_state)
+    vl, vt1, vrank = evaluate(va)
+    print(f"BEST val {vl:.4f}  top1 {vt1*100:.1f}%  mean_rank {vrank:.2f}")
+
+    ckpt = args.out_dir / "policy_head_h%d.pt" % h
+    torch.save({"w": head.w.detach(), "b": head.b.detach(), "h": h,
+                "n_codes": N_CODES, "val_loss": vl, "top1": vt1,
+                "mean_rank": vrank}, ckpt)
+    blob = args.out_dir / "policy_head_h%d.bin" % h
+    vals = head.w.detach().reshape(-1).tolist() + head.b.detach().tolist()
+    blob.write_bytes(struct.pack("<QQ", h, N_CODES) + struct.pack(f"<{len(vals)}f", *vals))
+    (args.out_dir / "policy_head_metrics.json").write_text(json.dumps(
+        {"h": h, "n_codes": N_CODES, "val_loss": vl, "top1": vt1,
+         "mean_rank": vrank, "train_rows": int(len(tr)), "val_rows": int(len(va))},
+        indent=2))
+    print(f"wrote {ckpt}\nwrote {blob}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
