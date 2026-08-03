@@ -56,18 +56,66 @@ def state_str(packed: bytes) -> str | None:
     return f"{p0},{p1},{w0},{w1},{side},{ch},{cv}"
 
 
+def champ_to_code(idx: int, pawn_me: int) -> int | None:
+    """Champion policy index -> OUR canonical move code.
+
+    Wall half VERIFIED decisively: mapping our occupied slots forward under this
+    row-flip puts 0/4804 already-placed walls into the champion's own legal-move
+    list, while every other row/col-flip hypothesis puts 25-32% there.
+
+    Pawn half: `pawn_me` is a MOVE ID (the engine assigns `self.pawn[p] = to`
+    with `to` the move id), so its row is 8 - pawn_me//9. Champion's row for
+    index idx is idx//9, and our direction codes live on that same axis.
+    """
+    if idx < 81:
+        mr = idx // 9 - (8 - pawn_me // 9)
+        dc = idx % 9 - pawn_me % 9
+        if mr == 0 and dc == 0:
+            return None
+        if dc == 0:
+            return 128 if mr > 0 else 129
+        if mr == 0:
+            return 130 if dc > 0 else 131
+        if mr > 0:
+            return 132 if dc > 0 else 133
+        return 134 if dc > 0 else 135
+    if idx < 145:
+        s = idx - 81
+        return (7 - s // 8) * 8 + (s % 8)
+    if idx < 209:
+        s = idx - 145
+        return 64 + (7 - s // 8) * 8 + (s % 8)
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--labels-db", type=Path, default=LABELS_DB)
     ap.add_argument("--out", type=Path, default=OUT_DIR / "champion_labels.jsonl")
-    ap.add_argument("--policy-top", type=int, default=32)
+    ap.add_argument("--policy-top", type=int, default=209,
+                    help="209 = full distribution. The forward pass computes all "
+                         "209 logits regardless, so truncating saves disk only, "
+                         "never compute -- and move ORDERING needs the ranking of "
+                         "the tail it should search last, not just the top mass.")
     ap.add_argument("--backend", default="directml")
     ap.add_argument("--device-id", type=int, default=1)
     ap.add_argument("--model-batch", type=int, default=256)
     ap.add_argument("--encode-workers", type=int, default=2)
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--cache-dir", type=Path,
+                    default=_REPO / "training/data/feature_cache_h64",
+                    help="supplies pawn_me, needed to decode pawn DIRECTION codes")
     args = ap.parse_args()
+
+    import numpy as np
+    row_keys = np.load(args.cache_dir / "row_position_keys.npy")
+    fv = np.memmap(args.cache_dir / "positions.bin", dtype=np.float32,
+                   mode="r").reshape(-1, 952)
+    pawn_me_arr = np.asarray(fv[:, 950]).astype(np.int64)
+    pawn_of = {bytes(row_keys[i]).hex(): int(pawn_me_arr[i])
+               for i in range(len(row_keys))}
+    print(f"pawn_me index: {len(pawn_of):,} positions", flush=True)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     done = set()
@@ -129,13 +177,47 @@ def main() -> int:
                     continue
                 rejected += len(resp.get("rejected") or [])
                 for r in resp.get("rows") or []:
+                    pm = pawn_of.get(r["id"])
+                    if pm is None:
+                        rejected += 1
+                        continue
+                    # Decode into OUR canonical codes here, so the file is
+                    # directly trainable instead of needing a second pass in a
+                    # different index space.
+                    # Restrict to LEGAL moves and renormalise over them. The head
+                    # emits all 209 slots including ones that do not exist in this
+                    # position; training the ordering net on those would spend
+                    # capacity on moves movegen will never hand it, and would put
+                    # their mass in the softmax denominator.
+                    legal = r.get("legal")
+                    legal_set = set(int(x) for x in legal) if legal else None
+                    acc: dict[int, float] = {}
+                    for idx, prob in zip(r["policy_idx"], r["policy_prob"]):
+                        i = int(idx)
+                        if legal_set is not None and i not in legal_set:
+                            continue
+                        c = champ_to_code(i, pm)
+                        if c is None:
+                            continue
+                        acc[c] = acc.get(c, 0.0) + float(prob)
+                    if not acc:
+                        rejected += 1
+                        continue
+                    tot = sum(acc.values())
+                    if tot <= 0.0:
+                        # Champion put no mass on any legal move (underflow on a
+                        # near-decided position). Fall back to uniform rather
+                        # than dropping the row: the value target is still good,
+                        # and a uniform policy is honestly "no preference".
+                        acc = {k: 1.0 for k in acc}
+                        tot = float(len(acc))
+                    ks = sorted(acc, key=lambda k: -acc[k])
                     fh.write(json.dumps({
                         "pos_key": r["id"],
                         "stm": r["side_to_move"],
                         "value_stm": r["value_stm"],
-                        "policy_idx": r["policy_idx"],
-                        "policy_prob": r["policy_prob"],
-                        "policy_tail": r["policy_tail"],
+                        "codes": ks,
+                        "probs": [round(acc[k] / tot, 6) for k in ks],
                     }, separators=(",", ":")) + "\n")
                     written += 1
                 fh.flush()

@@ -216,6 +216,10 @@ async function encodePositions(encoders, positions) {
           ply: encRes.ply,
           moves: position.moves || [],
           state: position.state,
+          // Legal moves in the champion's index space, so callers can restrict
+          // the policy to moves that actually exist in the position instead of
+          // carrying the head's near-zero mass on illegal slots.
+          legal: encRes.legal,
         };
       } catch (err) {
         rejected.push({ id, error: String(err?.message || err) });
@@ -267,6 +271,9 @@ async function evaluateRequest(runtime, request) {
         side_to_move: item.side,
         value_stm: value,
       };
+      if (item.legal) {
+        out.legal = item.legal;
+      }
       if (wantPolicy) {
         // The head emits logits; softmax here so the stored top-K carries real
         // probability mass and `policy_tail` says exactly how much was dropped.
