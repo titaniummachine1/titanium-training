@@ -53,16 +53,139 @@ IDX_BUCKET, IDX_PAWN_ME, IDX_PAWN_OPP = 949, 950, 951
 
 
 class PolicyHead(nn.Module):
-    """One weight vector per move code, scoring the shared hidden layer."""
+    """One weight vector per move code, scoring the shared hidden layer.
 
-    def __init__(self, hidden: int, n_codes: int = N_CODES) -> None:
+    With `spatial=True` the head also reads a per-cell plane, mirroring how the
+    champion's policy head works: it collapses its tower to 2 channels but keeps
+    all 81 cells, then maps that flattened map straight to logits. Our
+    accumulator has already collapsed space entirely, so the plain head has to
+    infer *where* everything is from a 64-dim summary -- and move ordering is
+    inherently spatial (which wall slot, which square).
+
+    The cell->code association is LEARNED rather than derived. Hand-deriving
+    which cells a move touches means re-deriving row conventions that differ
+    between move ids, pawn squares and wall slots, which is precisely where the
+    earlier pawn row-flip bug came from.
+
+    Cost note: the spatial term is one matvec per NODE (81 -> n_codes), not per
+    move, so it does not scale with the ~130-move list.
+    """
+
+    def __init__(self, hidden: int, n_codes: int = N_CODES, spatial: bool = False) -> None:
         super().__init__()
         self.w = nn.Parameter(torch.empty(n_codes, hidden))
         self.b = nn.Parameter(torch.zeros(n_codes))
         nn.init.normal_(self.w, std=0.01)
+        self.spatial = spatial
+        if spatial:
+            self.s = nn.Parameter(torch.empty(n_codes, 81))
+            nn.init.normal_(self.s, std=0.01)
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        return hidden @ self.w.t() + self.b
+    def forward(self, hidden: torch.Tensor, plane: torch.Tensor | None = None) -> torch.Tensor:
+        out = hidden @ self.w.t() + self.b
+        if self.spatial:
+            if plane is None:
+                raise ValueError("spatial head requires the per-cell plane")
+            out = out + plane @ self.s.t()
+        return out
+
+
+class ConvPolicyHead(nn.Module):
+    """Claustrophobia's policy architecture, scaled down to our budget.
+
+    Theirs: 16 planes -> 20x256 residual tower -> conv1x1 to 2 channels ->
+    flatten (2*81) -> FC to logits. We keep the SHAPE and shrink the tower,
+    feeding the 5 per-cell route planes the engine already computes.
+
+    The point of the comparison is that their design builds its features from
+    the raw board, whereas ours reuses an accumulator the search maintains for
+    free. Their 162->n_codes FC alone is ~22k MACs per node, already above our
+    whole per-call ordering budget, so this arm is expected to be expensive --
+    the question is whether the quality justifies it.
+    """
+
+    def __init__(self, planes: int = 5, ch: int = 8, n_codes: int = N_CODES,
+                 blocks: int = 1) -> None:
+        super().__init__()
+        layers = [nn.Conv2d(planes, ch, 3, padding=1), nn.ReLU()]
+        for _ in range(max(0, blocks - 1)):
+            layers += [nn.Conv2d(ch, ch, 3, padding=1), nn.ReLU()]
+        self.tower = nn.Sequential(*layers)
+        self.bottleneck = nn.Sequential(nn.Conv2d(ch, 2, 1), nn.ReLU())
+        self.fc = nn.Linear(2 * 81, n_codes)
+
+    def forward(self, hidden, plane):
+        x = plane.view(plane.shape[0], -1, 9, 9)
+        x = self.bottleneck(self.tower(x))
+        return self.fc(x.reshape(x.shape[0], -1))
+
+
+def head_macs(head: nn.Module, h: int, n_moves: int = 130) -> int:
+    """Approximate MACs per ordering call, for budget comparison."""
+    if isinstance(head, ConvPolicyHead):
+        total = 0
+        for m in head.tower:
+            if isinstance(m, nn.Conv2d):
+                total += 81 * m.in_channels * m.out_channels * 9
+        total += 81 * head.bottleneck[0].in_channels * 2
+        total += head.fc.in_features * head.fc.out_features
+        return total
+    total = n_moves * h           # per-move dot products
+    if getattr(head, "spatial", False):
+        total += 81 * head.s.shape[0]   # one matvec per node
+    return total
+
+
+def make_optimizer(head: nn.Module, args):
+    """AdamW, or Muon on the exactly-2D matrices with AdamW on the rest.
+
+    Muon = MomentUm Orthogonalized by Newton-Schulz: orthogonalize the momentum
+    buffer (polar factor, approximated by Newton-Schulz so no SVD is needed) and
+    apply that instead of the raw buffer, so no single singular direction
+    dominates the step. It is defined for 2D weight matrices; biases stay on
+    AdamW, per the method.
+
+    Expectation, stated up front: the h=64 head measured train 2.1144 vs val
+    2.1179 -- a capacity signature, not an optimisation one. A better optimiser
+    should reach the same floor faster rather than lower it.
+    """
+    if args.optimizer == "adamw":
+        return torch.optim.AdamW(head.parameters(), lr=args.lr,
+                                 weight_decay=args.weight_decay)
+    if not hasattr(torch.optim, "Muon"):
+        print("torch.optim.Muon unavailable; falling back to adamw", flush=True)
+        return torch.optim.AdamW(head.parameters(), lr=args.lr,
+                                 weight_decay=args.weight_decay)
+    # torch.optim.Muon requires EXACTLY 2D params; biases go to AdamW.
+    mats = [p for p in head.parameters() if p.ndim == 2]
+    rest = [p for p in head.parameters() if p.ndim != 2]
+    opts = []
+    if mats:
+        # Muon's update-norm geometry differs from Adam's, so the same numeric LR
+        # is not a comparable step size -- scale it down rather than reusing --lr
+        # verbatim and calling the comparison fair.
+        opts.append(torch.optim.Muon(mats, lr=args.lr * args.muon_lr_scale,
+                                     weight_decay=args.weight_decay))
+    if rest:
+        opts.append(torch.optim.AdamW(rest, lr=args.lr,
+                                      weight_decay=args.weight_decay))
+    return _MultiOpt(opts)
+
+
+class _MultiOpt:
+    """Drive Muon and AdamW together behind one optimizer-shaped interface."""
+
+    def __init__(self, opts):
+        self.opts = opts
+        self.param_groups = [g for o in opts for g in o.param_groups]
+
+    def zero_grad(self, set_to_none: bool = True):
+        for o in self.opts:
+            o.zero_grad(set_to_none=set_to_none)
+
+    def step(self):
+        for o in self.opts:
+            o.step()
 
 
 def masked_soft_ce(logits, codes, probs, mask):
@@ -133,8 +256,21 @@ def main() -> int:
     ap.add_argument("--max-moves", type=int, default=64)
     ap.add_argument("--seed", type=int, default=20260802)
     ap.add_argument("--max-rows", type=int, default=0)
+    ap.add_argument("--arch", choices=["linear","spatial","conv"], default=None,
+                    help="conv = Claustrophobia-shaped tower->1x1->FC, scaled down")
+    ap.add_argument("--conv-ch", type=int, default=8)
+    ap.add_argument("--conv-blocks", type=int, default=1)
+    ap.add_argument("--spatial", action="store_true",
+                    help="add the champion-style per-cell plane term (ROUTE_ME)")
+    ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
+    ap.add_argument("--muon-lr-scale", type=float, default=0.1,
+                    help="Muon step geometry differs from Adam's; --lr is not "
+                         "directly comparable, so scale it for the 2D group")
     args = ap.parse_args()
 
+    if args.arch is None:
+        args.arch = 'spatial' if args.spatial else 'linear'
+    args.spatial = args.arch in ('spatial', 'conv')
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     torch.set_num_threads(1)  # measured optimum on this box
@@ -196,6 +332,20 @@ def main() -> int:
             print(f"  hidden {i:,}/{len(rows):,}", flush=True)
     print(f"hidden precomputed in {time.time()-t0:.0f}s -> {tuple(hid.shape)}", flush=True)
 
+    # ROUTE_ME occupies fv[139:220]. Verified to share the pawn cell indexing
+    # (ROUTE_ME[pawn_me] == 1.0 on 100% of sampled rows) and the same canonical
+    # frame as the accumulator, so it lines up with the mirrored move codes.
+    plane = None
+    if args.spatial:
+        n_pl = 405 if args.arch == 'conv' else 81
+        plane = torch.empty(len(rows), n_pl, dtype=torch.float32)
+        for i in range(0, len(rows), CH):
+            sel = rows[i:i + CH]
+            hi = 544 if args.arch == 'conv' else 220
+            plane[i:i + len(sel)] = torch.from_numpy(
+                np.asarray(data[sel][:, 139:hi]).copy())
+        print(f"spatial plane loaded -> {tuple(plane.shape)}", flush=True)
+
     codes_np, probs_np, mask_np = build_pack(tgt, tidx, args.max_moves)
     codes = torch.from_numpy(codes_np)
     probs = torch.from_numpy(probs_np)
@@ -206,8 +356,13 @@ def main() -> int:
     if len(va) == 0:
         raise SystemExit("empty validation split -- refusing to train blind")
 
-    head = PolicyHead(h)
-    opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    head = (ConvPolicyHead(planes=5, ch=args.conv_ch, blocks=args.conv_blocks)
+            if args.arch == 'conv' else PolicyHead(h, spatial=args.spatial))
+    macs = head_macs(head, h)
+    print(f"arch={args.arch} params={sum(q.numel() for q in head.parameters()):,} "
+          f"MACs/call={macs:,} (~{macs*0.068:.0f}/node, CAT budget 220) "
+          f"optimizer={args.optimizer}", flush=True)
+    opt = make_optimizer(head, args)
     steps_per_epoch = max(1, math.ceil(len(tr) / args.batch))
     total_steps = steps_per_epoch * args.epochs
 
@@ -224,7 +379,7 @@ def main() -> int:
         t1s, ranks = [], []
         for i in range(0, len(idx), args.batch):
             s = idx[i:i + args.batch]
-            lg = head(hid[s])
+            lg = head(hid[s], None if plane is None else plane[s])
             tot += masked_soft_ce(lg, codes[s], probs[s], mask[s]).item() * len(s)
             n += len(s)
             a, b_ = ordering_metrics(lg, codes[s], probs[s], mask[s])
@@ -239,9 +394,10 @@ def main() -> int:
         run = cnt = 0.0
         for i in range(0, len(perm), args.batch):
             s = perm[i:i + args.batch]
+            cur_lr = lr_at(step)
             for g in opt.param_groups:
-                g["lr"] = lr_at(step)
-            lg = head(hid[s])
+                g["lr"] = cur_lr * g.get("_lr_mul", 1.0)
+            lg = head(hid[s], None if plane is None else plane[s])
             loss = masked_soft_ce(lg, codes[s], probs[s], mask[s])
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -267,17 +423,29 @@ def main() -> int:
 
     # `/` and `%` share precedence and bind left-to-right, so the format must be
     # parenthesised or Python evaluates (out_dir / "...") % h and raises.
-    ckpt = args.out_dir / f"policy_head_h{h}.pt"
-    torch.save({"w": head.w.detach(), "b": head.b.detach(), "h": h,
-                "n_codes": N_CODES, "val_loss": vl, "top1": vt1,
-                "mean_rank": vrank}, ckpt)
-    blob = args.out_dir / f"policy_head_h{h}.bin"
-    vals = head.w.detach().reshape(-1).tolist() + head.b.detach().tolist()
-    blob.write_bytes(struct.pack("<QQ", h, N_CODES) + struct.pack(f"<{len(vals)}f", *vals))
+    ckpt = args.out_dir / f"policy_head_{args.arch}_h{h}.pt"
+    torch.save({"arch": args.arch, "h": h, "n_codes": N_CODES,
+                "state_dict": head.state_dict(),
+                "val_loss": vl, "top1": vt1, "mean_rank": vrank}, ckpt)
+    blob = None
+    if args.arch in ("linear", "spatial"):
+        # Flat blob for the engine loader: header, W, b, then S when present.
+        blob = args.out_dir / f"policy_head_h{h}.bin"
+        vals = head.w.detach().reshape(-1).tolist() + head.b.detach().tolist()
+        if args.spatial:
+            vals += head.s.detach().reshape(-1).tolist()
+        blob.write_bytes(struct.pack("<QQ", h, N_CODES)
+                         + struct.pack(f"<{len(vals)}f", *vals))
+    else:
+        # conv weights need a different engine-side reader than the flat
+        # W/b(/S) layout; not emitting a blob that the loader would misparse.
+        print("note: conv arch checkpointed as .pt only -- the engine's flat "
+              "blob reader does not describe a conv tower", flush=True)
     (args.out_dir / "policy_head_metrics.json").write_text(json.dumps(
-        {"h": h, "n_codes": N_CODES, "val_loss": vl, "top1": vt1,
-         "mean_rank": vrank, "train_rows": int(len(tr)), "val_rows": int(len(va))},
-        indent=2))
+        {"arch": args.arch, "h": h, "n_codes": N_CODES, "val_loss": vl,
+         "top1": vt1, "mean_rank": vrank, "macs_per_call": head_macs(head, h),
+         "params": sum(q.numel() for q in head.parameters()),
+         "train_rows": int(len(tr)), "val_rows": int(len(va))}, indent=2))
     print(f"wrote {ckpt}\nwrote {blob}")
     return 0
 
