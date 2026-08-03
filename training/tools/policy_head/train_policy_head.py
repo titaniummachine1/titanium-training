@@ -105,7 +105,7 @@ class ConvPolicyHead(nn.Module):
     """
 
     def __init__(self, planes: int = 5, ch: int = 8, n_codes: int = N_CODES,
-                 blocks: int = 1, hidden: int = 0) -> None:
+                 blocks: int = 1, hidden: int = 0, bn: int = 2) -> None:
         super().__init__()
         # hidden>0 keeps the accumulator term. The search maintains the
         # accumulator for evaluation anyway, so a conv-only head pays full price
@@ -119,8 +119,11 @@ class ConvPolicyHead(nn.Module):
         for _ in range(max(0, blocks - 1)):
             layers += [nn.Conv2d(ch, ch, 3, padding=1), nn.ReLU()]
         self.tower = nn.Sequential(*layers)
-        self.bottleneck = nn.Sequential(nn.Conv2d(ch, 2, 1), nn.ReLU())
-        self.fc = nn.Linear(2 * 81, n_codes)
+        # bn is the encoder->decoder bottleneck width. It multiplies the FC,
+        # which is the dominant cost, so it matters far more than tower width.
+        self.bn = bn
+        self.bottleneck = nn.Sequential(nn.Conv2d(ch, bn, 1), nn.ReLU())
+        self.fc = nn.Linear(bn * 81, n_codes)
 
     def forward(self, hidden, plane):
         x = plane.view(plane.shape[0], -1, 9, 9)
@@ -138,7 +141,7 @@ def head_macs(head: nn.Module, h: int, n_moves: int = 130) -> int:
         for m in head.tower:
             if isinstance(m, nn.Conv2d):
                 total += 81 * m.in_channels * m.out_channels * 9
-        total += 81 * head.bottleneck[0].in_channels * 2
+        total += 81 * head.bottleneck[0].in_channels * head.bn
         total += head.fc.in_features * head.fc.out_features
         if head.hidden:
             total += n_moves * head.hidden
@@ -273,6 +276,8 @@ def main() -> int:
                     help="conv = Claustrophobia-shaped tower->1x1->FC, scaled down")
     ap.add_argument("--conv-ch", type=int, default=8)
     ap.add_argument("--conv-blocks", type=int, default=1)
+    ap.add_argument("--conv-bn", type=int, default=2,
+                    help="bottleneck channels; multiplies the decoder FC")
     ap.add_argument("--spatial", action="store_true",
                     help="add the champion-style per-cell plane term (ROUTE_ME)")
     ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
@@ -370,6 +375,7 @@ def main() -> int:
         raise SystemExit("empty validation split -- refusing to train blind")
 
     head = (ConvPolicyHead(planes=5, ch=args.conv_ch, blocks=args.conv_blocks,
+                           bn=args.conv_bn,
                            hidden=(h if args.arch == 'hybrid' else 0))
             if args.arch in ('conv', 'hybrid')
             else PolicyHead(h, spatial=args.spatial))
