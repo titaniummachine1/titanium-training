@@ -105,8 +105,16 @@ class ConvPolicyHead(nn.Module):
     """
 
     def __init__(self, planes: int = 5, ch: int = 8, n_codes: int = N_CODES,
-                 blocks: int = 1) -> None:
+                 blocks: int = 1, hidden: int = 0) -> None:
         super().__init__()
+        # hidden>0 keeps the accumulator term. The search maintains the
+        # accumulator for evaluation anyway, so a conv-only head pays full price
+        # for spatial features while discarding information that is already free.
+        self.hidden = hidden
+        if hidden:
+            self.w = nn.Parameter(torch.empty(n_codes, hidden))
+            self.b = nn.Parameter(torch.zeros(n_codes))
+            nn.init.normal_(self.w, std=0.01)
         layers = [nn.Conv2d(planes, ch, 3, padding=1), nn.ReLU()]
         for _ in range(max(0, blocks - 1)):
             layers += [nn.Conv2d(ch, ch, 3, padding=1), nn.ReLU()]
@@ -117,7 +125,10 @@ class ConvPolicyHead(nn.Module):
     def forward(self, hidden, plane):
         x = plane.view(plane.shape[0], -1, 9, 9)
         x = self.bottleneck(self.tower(x))
-        return self.fc(x.reshape(x.shape[0], -1))
+        out = self.fc(x.reshape(x.shape[0], -1))
+        if self.hidden:
+            out = out + hidden @ self.w.t() + self.b
+        return out
 
 
 def head_macs(head: nn.Module, h: int, n_moves: int = 130) -> int:
@@ -129,6 +140,8 @@ def head_macs(head: nn.Module, h: int, n_moves: int = 130) -> int:
                 total += 81 * m.in_channels * m.out_channels * 9
         total += 81 * head.bottleneck[0].in_channels * 2
         total += head.fc.in_features * head.fc.out_features
+        if head.hidden:
+            total += n_moves * head.hidden
         return total
     total = n_moves * h           # per-move dot products
     if getattr(head, "spatial", False):
@@ -256,7 +269,7 @@ def main() -> int:
     ap.add_argument("--max-moves", type=int, default=64)
     ap.add_argument("--seed", type=int, default=20260802)
     ap.add_argument("--max-rows", type=int, default=0)
-    ap.add_argument("--arch", choices=["linear","spatial","conv"], default=None,
+    ap.add_argument("--arch", choices=["linear","spatial","conv","hybrid"], default=None,
                     help="conv = Claustrophobia-shaped tower->1x1->FC, scaled down")
     ap.add_argument("--conv-ch", type=int, default=8)
     ap.add_argument("--conv-blocks", type=int, default=1)
@@ -270,7 +283,7 @@ def main() -> int:
 
     if args.arch is None:
         args.arch = 'spatial' if args.spatial else 'linear'
-    args.spatial = args.arch in ('spatial', 'conv')
+    args.spatial = args.arch in ('spatial', 'conv', 'hybrid')
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     torch.set_num_threads(1)  # measured optimum on this box
@@ -337,11 +350,11 @@ def main() -> int:
     # frame as the accumulator, so it lines up with the mirrored move codes.
     plane = None
     if args.spatial:
-        n_pl = 405 if args.arch == 'conv' else 81
+        n_pl = 405 if args.arch in ('conv', 'hybrid') else 81
         plane = torch.empty(len(rows), n_pl, dtype=torch.float32)
         for i in range(0, len(rows), CH):
             sel = rows[i:i + CH]
-            hi = 544 if args.arch == 'conv' else 220
+            hi = 544 if args.arch in ('conv', 'hybrid') else 220
             plane[i:i + len(sel)] = torch.from_numpy(
                 np.asarray(data[sel][:, 139:hi]).copy())
         print(f"spatial plane loaded -> {tuple(plane.shape)}", flush=True)
@@ -356,8 +369,10 @@ def main() -> int:
     if len(va) == 0:
         raise SystemExit("empty validation split -- refusing to train blind")
 
-    head = (ConvPolicyHead(planes=5, ch=args.conv_ch, blocks=args.conv_blocks)
-            if args.arch == 'conv' else PolicyHead(h, spatial=args.spatial))
+    head = (ConvPolicyHead(planes=5, ch=args.conv_ch, blocks=args.conv_blocks,
+                           hidden=(h if args.arch == 'hybrid' else 0))
+            if args.arch in ('conv', 'hybrid')
+            else PolicyHead(h, spatial=args.spatial))
     macs = head_macs(head, h)
     print(f"arch={args.arch} params={sum(q.numel() for q in head.parameters()):,} "
           f"MACs/call={macs:,} (~{macs*0.068:.0f}/node, CAT budget 220) "
