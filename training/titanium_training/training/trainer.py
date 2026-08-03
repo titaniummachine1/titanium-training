@@ -15,7 +15,7 @@ Usage:
 
 Options:
     --data PATH          JSONL file from datagen.py
-    --weights PATH       Starting weights (default: engine/src/titanium/net_weights.bin)
+    --weights PATH       Starting weights (default: engine/src/weights/net_weights.bin)
     --out-dir DIR        Checkpoint + output directory (default: training/checkpoints)
     --epochs N           Number of passes over data (default: 20)
     --batch N            Batch size (default: 512)
@@ -117,7 +117,7 @@ NET_MIRS = [(7 - i // 8) * 8 + (7 - i % 8) for i in range(64)]
 NET_BKT  = [(i // 9 // 3) * 3 + (i % 9) // 3 for i in range(81)]
 
 ROOT    = Path(__file__).resolve().parents[3]
-WEIGHTS = ROOT / "engine" / "src" / "titanium" / "net_weights.bin"
+WEIGHTS = ROOT / "engine" / "src" / "weights" / "net_weights.bin"
 TRAINING_SCHEMA = "halfpw-sparse-route5-catv5-normalized5-ws20-v1"
 # Validation-metric identity: best_val is only comparable within matching semantics.
 LOSS_SEMANTICS_VERSION = "wdl-bce-sigmoid-scale400-v1"
@@ -515,7 +515,12 @@ class CachedDataset(Dataset):
     """
     FV_LEN = 952
 
-    def __init__(self, cache_dir: Path, split: str):
+    def __init__(self, cache_dir: Path, split: str, external_targets=None):
+        # external_targets: row-aligned float32 array replacing the cache's own
+        # fv[0] target. Used to retrain on champion evaluations without paying
+        # for a 3h feature-cache rebuild; same convention (win probability in
+        # [0,1], side-to-move relative).
+        self.external_targets = external_targets
         self.cache_dir = Path(cache_dir)
         meta = json.loads((self.cache_dir / "meta.json").read_text(encoding="utf-8"))
         n_all = meta["n_total"]
@@ -562,8 +567,9 @@ class CachedDataset(Dataset):
     def __getitem__(self, i):
         row = int(self.active_row_indices()[i])
         fv = np.array(self.data[row])  # copy from memmap
+        tgt = float(fv[0]) if self.external_targets is None else float(self.external_targets[row])
         return {
-            "target":               torch.tensor(float(fv[0]),   dtype=torch.float32),
+            "target":               torch.tensor(tgt,            dtype=torch.float32),
             "d_me":                 torch.tensor(float(fv[1]),   dtype=torch.float32),
             "d_opp":                torch.tensor(float(fv[2]),   dtype=torch.float32),
             "w_me":                 torch.tensor(float(fv[3]),   dtype=torch.float32),
@@ -803,6 +809,10 @@ def main():
                     help="Minimum training samples")
     ap.add_argument("--patience",         type=int, default=100,
                     help="Early-stop after N epochs with no val_loss improvement (0=disabled)")
+    ap.add_argument("--value-targets",    default=None,
+                    help="row-aligned .npy of win-probability targets replacing the "
+                         "cache's fv[0] (e.g. champion evaluations), so the value net "
+                         "can be retrained on better labels without rebuilding the cache")
     ap.add_argument("--no-parity",        action="store_true",
                     help="Skip parity_check before training (unsafe; use only when engine/Python eval diverge)")
     ap.add_argument("--log-every",        type=int, default=100,
@@ -1128,11 +1138,16 @@ def main():
             print(f"ERROR: feature cache invalid: {_reason}")
             print("  Rebuild: python training/build_feature_cache.py")
             sys.exit(1)
-        train_ds = CachedDataset(_cdir, "train")
-        val_ds   = CachedDataset(_cdir, "val")
+        _ext = None
+        if getattr(args, "value_targets", None):
+            _ext = np.load(args.value_targets)
+            print(f"external value targets: {args.value_targets} "
+                  f"({len(_ext):,} rows, mean {_ext.mean():.4f})", flush=True)
+        train_ds = CachedDataset(_cdir, "train", external_targets=_ext)
+        val_ds   = CachedDataset(_cdir, "val", external_targets=_ext)
         recent_val_ds = None
         if (_cdir / "recent_val_indices.npy").is_file():
-            recent_val_ds = CachedDataset(_cdir, "recent_val")
+            recent_val_ds = CachedDataset(_cdir, "recent_val", external_targets=_ext)
         print(f"Feature cache: {_cdir}")
         print(f"  train={len(train_ds):,}  val={len(val_ds):,}  (full corpus)")
         if recent_val_ds is not None:
@@ -1677,7 +1692,7 @@ def main():
     post_train_check()
     if usage_con is not None:
         usage_con.close()
-    print("To test: copy net_weights_best.bin -> engine/src/titanium/net_weights.bin, rebuild, run match vs baseline.")
+    print("To test: copy net_weights_best.bin -> engine/src/weights/net_weights.bin, rebuild, run match vs baseline.")
 
 
 if __name__ == "__main__":
