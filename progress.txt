@@ -1,0 +1,40 @@
+# Titanium Engine — Progress Notes
+
+## Signed by: Cascade (Opus)
+
+### 2026-08-04 Session
+
+**Arena Game Scraping (DONE)**
+- Scraper: training/tools/datagen/scrape_arena.py
+- Verification: training/tools/datagen/verify_arena.py
+- 96 quality games from quoridor-arena.sparky.qzz.io/bots/path-clash
+- Filtered to: Sugiyama (1425 Elo), Titanium v18 (1207), Titanium v19 (1149), Sparky (1134)
+- Excluded: Gorison, Gemini, Claude bots (low Elo / non-representative)
+- DB: training/runs/arena_games2.db
+- All 96 games verified: replay correctly, outcomes match final positions
+- API: /api/bot-arena/{gameId}/history?offset=N&limit=20 for listing
+        /api/bot-arena/matches/{matchId} for full replay with actions[]
+
+**RL Dist-Field Flywheel (DONE — SATURATED)**
+- Script: training/tools/policy_head/rl_nnue_dist_flywheel.py
+- 5 iterations, 200 self-play games each, 63K positions total
+- Val BCE: 0.6381 → 0.6669 (iter 1 had tiny dataset, stabilized after)
+- Val accuracy: ~63.5% — plateaued
+- Gate: flywheel vs pretrained = 52W-48L (0.520) — inconclusive
+- Output: training/runs/rl_dist_flywheel/dist_final.bin
+- Assessment: 243 params is too few for meaningful gains. Saturated.
+
+**Combined Training (DONE — MARGINAL)**
+- Script: training/tools/datagen/train_combined_dist.py
+- Combined 5.6K arena positions + 63K self-play positions = 69K total
+- 20 epochs, lr=3e-4, val BCE 0.6616, val acc 63.5%
+- Gate: combined vs pretrained = 53W-47L (0.530) — promising but not conclusive
+- Output: training/runs/combined_dist/dist_combined.bin
+- Assessment: Slightly better than flywheel alone. Arena data adds useful signal
+  but dist-field capacity is the bottleneck.
+
+### Next Steps
+- Pivot to policy head training (higher parameter count, move selection)
+- Use arena + self-play game data for policy labels
+- Re-scrape arena as new games accumulate
+- Consider 200+ game gate for combined dist if we want statistical confirmation
