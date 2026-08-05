@@ -38,3 +38,50 @@
 - Use arena + self-play game data for policy labels
 - Re-scrape arena as new games accumulate
 - Consider 200+ game gate for combined dist if we want statistical confirmation
+
+### 2026-08-05 Session (Cascade, continued)
+
+**wallq_tc Experiment (DONE — FAILED)**
+- Branch: experiment/wallq-tc (commit be4230c)
+- Implemented wall quiescence leaf correction with interdiction counting
+- Constants from barrier-race reference: INTERDICTION_ME_CP=69, INTERDICTION_OPP_CP=62, CAP=10, WINDOW=150cp
+- Gate: 100 games, 1s/move (NOTE: should have been 1 min/game — wrong TC)
+- Result: A (main) 59 - B (wallq_tc) 40 → main +68 Elo
+- wallq_tc clearly hurts at this TC. Possible causes: eval scale mismatch, NPS cost, correction direction wrong
+- Branch preserved for future reference
+
+**Policy Flywheel Improvements**
+- Added read_blob_v2() to load previous checkpoints (was missing — each restart lost all progress!)
+- Added --resume flag to continue from policy_best.bin
+- Increased default games-per-iter from 16 → 32
+- Previous run (6 iterations, 48ch/4blocks/4head_ch): val 2.24→1.93, top1 51.1%→54.9%
+- Current run: 64ch/6blocks/8head_ch (194K params), 32 games/iter, 20 iterations, fresh start
+- Architecture note: residual blocks use 1x1 convolutions (not 3x3) — limits spatial learning
+
+**NN Architecture Research (saved to memory)**
+- Lc0 smallest useful: 10 blocks × 128 filters (~1M params)
+- AlphaQuoridor: 6 residual blocks, 3x3 conv, BN, policy+value heads
+- Current policy (194K params) is very small vs Lc0 minimum (~1M)
+- Next size to try: 128ch, 8-10 blocks (~500K-1M params)
+- SE layers worth adding if going larger
+- 1x1 convs in residual blocks should be upgraded to 3x3
+
+**SPRT Gate Protocol**
+- Correct TC: 1 minute per game total (not 1s per move)
+- 100 games minimum
+- Run via: node site/self_match.js --bin-a main.exe --bin-b experiment.exe --time 1 --games 100
+  (but --time is per-move, need to figure out per-game TC)
+
+**Policy Flywheel Status**
+- Running: 64ch, 6 blocks, 8 head_ch, 32 games/iter, 20 iterations
+- Iteration 1 in progress (self-play phase)
+- Previous iteration 1 (before kill) reached epoch 86, val 1.8746, top1 57.7%
+- That was actually fresh-start (couldn't resume due to architecture mismatch)
+
+### Pending
+- Wait for policy flywheel to saturate (20 iterations × ~32 games each)
+- Once saturated: SPRT gate with policy vs main (1 min/game TC, 100 games)
+- If policy gains Elo: try larger architecture (128ch, 8-10 blocks, 3x3 convs)
+- If not: try smaller and distill
+- Eventually: v20 release with trained policy + NNUE, phase out CAT
+- LMR tuning: separate net or read policy attention for move ordering
