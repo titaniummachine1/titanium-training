@@ -227,16 +227,23 @@ def run_self_play(weights_path, n_games, time_per_move, out_db, tag, threads=8):
     return len(games)
 
 
-def extract_all_data(arena_db, rl_db, min_ply=2, max_ply=150):
+def extract_all_data(arena_db, rl_db, min_ply=2, max_ply=150, recent_n=None):
+    """Extract training data. If recent_n is set, only use the last N self-play games (sliding window)."""
     all_features, all_actions, all_game_ids = [], [], []
     gid = 0
     for db_path, label in [(arena_db, "arena"), (rl_db, "self-play")]:
         if not db_path.exists(): continue
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT moves, moves_bin, outcome FROM games").fetchall()
+        if recent_n is not None and label == "self-play":
+            rows = conn.execute(
+                "SELECT moves, moves_bin, outcome FROM games ORDER BY rowid DESC LIMIT ?",
+                (recent_n,)).fetchall()
+            print(f"    {label}: {len(rows)} games (recent {recent_n} window)", flush=True)
+        else:
+            rows = conn.execute("SELECT moves, moves_bin, outcome FROM games").fetchall()
+            print(f"    {label}: {len(rows)} games", flush=True)
         conn.close()
-        print(f"    {label}: {len(rows)} games", flush=True)
         for row in rows:
             moves = moves_from_row(row["moves"], row["moves_bin"])
             try: states = replay_game(moves)
@@ -307,7 +314,7 @@ def main():
     ap.add_argument("--iterations", type=int, default=10)
     ap.add_argument("--games-per-iter", type=int, default=32)
     ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--time-per-move", type=float, default=0.3)
+    ap.add_argument("--time-per-move", type=float, default=2.0)
     ap.add_argument("--epochs", type=int, default=200)
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -323,6 +330,8 @@ def main():
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
     ap.add_argument("--seed", type=int, default=20260804)
     ap.add_argument("--resume", action="store_true", help="Load best checkpoint from out-dir if it exists")
+    ap.add_argument("--recent-games", type=int, default=200,
+                    help="Only use last N self-play games for training (0=all). Prevents stale data.")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed); np.random.seed(args.seed)
@@ -363,10 +372,11 @@ def main():
             print("  no games generated, skipping", flush=True)
             continue
 
-        # 2. Extract all data
+        # 2. Extract training data (sliding window: only recent self-play + all arena)
         print("  extracting training data...", flush=True)
         t0 = time.time()
-        features, actions, game_ids = extract_all_data(ARENA_DB, RL_GAMES_DB)
+        recent_window = args.recent_games if args.recent_games > 0 else None
+        features, actions, game_ids = extract_all_data(ARENA_DB, RL_GAMES_DB, recent_n=recent_window)
         print(f"  {len(features):,} positions in {time.time()-t0:.0f}s", flush=True)
         if len(features) < 1000:
             print("  too few positions, skipping training", flush=True)
