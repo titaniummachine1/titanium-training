@@ -601,3 +601,42 @@ Recorded because each one produced plausible, wrong numbers.
    (180-degree rotation when turn == 1). Both compile, run, and produce
    believable numbers.
 
+---
+
+# CAT IS NOT DEAD WEIGHT — it earns its keep through LMR, not ordering
+
+This reverses the earlier verdict in this document. Measured at depth 6 over
+the same 1,200 stage-balanced positions, with B1 active in every arm:
+
+| arm | nodes | vs best | wall-clock |
+|---|---|---|---|
+| CAT heat + v16 LMR (**current**) | **37,936,381** | — | 24.21s |
+| no CAT at all (LMR falls back to ACE) | 42,087,425 | **+10.9%** | 24.15s |
+| v16 LMR kept, CAT heat withheld | 47,994,018 | **+26.5%** | 26.88s |
+
+Withholding the heat while keeping the v16 LMR path is the **worst** arm by a
+wide margin. With every heat at 0, `max_wall_impact == 0`, so
+`attention_ratio` collapses to a constant 1.0 — v16 LMR then treats every wall
+as maximally hot and its reduction decisions go badly wrong.
+
+So CAT's value is entirely in **LMR's `attention_ratio`**, not in move
+ordering. Both statements hold at once, and they are not in conflict:
+
+- CAT's ORDERING slot is worthless — it holds the best move 2.4% of the time,
+  and improving accuracy inside it from 15.5% to 88.1% bought +1.12% nodes.
+- CAT's LMR contribution is worth 11-27% of nodes.
+
+**Do not delete CAT.** The earlier "near dead weight, consider deleting it"
+conclusion was drawn from the ordering measurements alone and was wrong,
+because it never tested the other consumer. Note also that removing CAT costs
+nodes at roughly equal wall-clock (24.15s vs 24.21s): the heatmap build pays
+for itself.
+
+This also strengthens the QBR point. LMR quality depends on the attention
+signal it is fed, so an LMR gate run against a mis-fed or absent attention
+input measures the interaction, not the mechanism.
+
+**Methodology trap #8:** a component with two consumers cannot be judged by
+one of them. `CAT_ENABLED=false` conflated "no CAT heat" with "no v16 LMR";
+only the third arm (`CAT_HEAT_ENABLED=false`, v16 path alive) separated them.
+

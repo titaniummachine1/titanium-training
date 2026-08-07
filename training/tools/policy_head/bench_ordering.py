@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -89,12 +90,16 @@ def run_bench(packed: np.ndarray, depth: int, tag: str) -> np.ndarray:
 
     out_path = BENCH_DIR / f"nodes_{tag}_d{depth}.bin"
     print(f"  running order-bench (depth {depth}) -> {out_path.name} ...", flush=True)
+    t0 = time.time()
     r = subprocess.run(
         [str(ENGINE), "order-bench", "--input", str(in_path),
          "--output", str(out_path), "--depth", str(depth)],
         capture_output=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.decode("utf-8", "replace")[-3000:])
+    elapsed = time.time() - t0
+    (BENCH_DIR / f"elapsed_{tag}_d{depth}.txt").write_text(f"{elapsed:.3f}")
+    print(f"  wall-clock {elapsed:.1f}s", flush=True)
     raw = np.fromfile(out_path, dtype=np.uint8).reshape(-1, OUT_LEN)
     return raw
 
@@ -202,6 +207,8 @@ def main() -> int:
 
     raw = run_bench(packed, args.depth, args.tag)
     res = summarize(raw, stage_id, args.tag, args.depth)
+    _ef = BENCH_DIR / f"elapsed_{args.tag}_d{args.depth}.txt"
+    res["elapsed_s"] = float(_ef.read_text()) if _ef.exists() else None
     out = BENCH_DIR / f"summary_{args.tag}_d{args.depth}.json"
     out.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
