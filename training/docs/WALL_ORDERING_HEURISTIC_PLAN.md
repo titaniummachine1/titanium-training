@@ -806,3 +806,40 @@ stop.
 Three layers of proxy, three different answers. Only the last one is the
 objective. **Nothing merges to main on a node count.**
 
+---
+
+# FINAL GATE: CAT_LEVELS=2 ALSO REJECTED. The +56 Elo was noise.
+
+| run | games | record | score | Elo | 95% CI |
+|---|---|---|---|---|---|
+| B1 + CAT_LEVELS=2 | 100 | 46W 1D 53L | 0.465 | -24 | [-95, +44] |
+| CAT_LEVELS=2 alone | 100 | 58W 0D 42L | 0.580 | **+56** | [-12, +128] |
+| **CAT_LEVELS=2 alone** | **390** | **187W 0D 203L** | **0.479** | **-14** | **[-49, +20]** |
+
+The 100-game run said +56 Elo. The 390-game run on the same binaries says
+-14. **The +56 was sampling noise**, exactly as its CI warned ([-12, +128]
+spans 140 Elo). The harness early-stopped again: 0.500 unreachable.
+
+**Nothing from this session improves playing strength.** Not B1, not the
+convergence term, not the asymmetric cut, not CAT_LEVELS=2.
+
+### The 100-game gate is not a gate
+
+This is the cleanest possible demonstration. A 100-game result with a CI
+spanning ~140 Elo can point the wrong way by 70 Elo. It cannot distinguish
++56 from -14. Do not make a ship/no-ship decision on 100 games; use it only
+to kill obviously-bad candidates, never to promote.
+
+### Final scoreboard for the session
+
+| candidate | corpus | nodes | ELO (n>=390) |
+|---|---|---|---|
+| B1 pawn base | good shape | -1.76% | not isolated, rejected in combo |
+| convergence | 2.2x swing | +2.07% | not tested |
+| asymmetric cut | 88.1% vs 15.5% | +1.12% | not tested |
+| CAT_LEVELS=2 | — | **-20% @ d7** | **-14, REJECTED** |
+
+Four layers of proxy — corpus top-1, node count, wall-clock, 100-game match —
+and every one of them pointed somewhere the 390-game match did not. The only
+measurement that ever told the truth was the large-sample match.
+
