@@ -1,0 +1,265 @@
+# Move-ordering policy — project state and resume notes
+
+**Last updated:** 2026-08-07
+**Branch:** `feat/policy-ordering-replaces-cat` — exists in **both** repos
+**Read next:** `training/tools/policy_head/ORDERING_TRAINING_NOTES.md` (technical postmortem)
+
+If you are a new session picking this up, read this file top to bottom before
+running anything. It is written so you never have to reconstruct context from
+the code again.
+
+---
+
+## 1. The goal, stated once
+
+> Titanium's alpha-beta search already orders moves. Capture that ordering,
+> train a small policy head to reproduce it from the board alone, and use it
+> instead of CAT for move ordering (and later LMR) at cold start.
+
+It is supervised ranking. Not AlphaZero, not MCTS distillation, not a
+match-strength experiment.
+
+**Ship rule: nothing merges to main until the policy beats CAT.** The engine
+tree is for playing strength only — see §6.
+
+---
+
+## 2. Where things stand
+
+### Repo layout — two separate git repos
+
+| Repo | Path | Branch |
+|---|---|---|
+| Parent (training lives here) | `Quoridor best AI/` | `feat/policy-ordering-replaces-cat` |
+| Engine (own repo) | `Quoridor best AI/engine/` | `feat/policy-ordering-replaces-cat` |
+
+`engine/` is **not** a subdirectory of the parent repo — it is a submodule
+with its own history. Always check `git -C engine branch --show-current`
+before editing engine code.
+
+### Commits on the branch
+
+```
+engine  9a1c799  feat(policy): ordering-policy capture + inference, moved off main
+parent  d31cd95e feat(policy): preserve the move-ordering training toolchain
+parent  ec76101b fix(policy): the "CAT baseline" was the label prior, not CAT
+```
+
+Engine `main` is clean and untouched. Engine working tree is clean.
+
+The parent still has ~49 modified files from earlier sessions (claustro
+teacher, ka teacher, `binary_match`, research READMEs). They are unrelated to
+ordering policy and were deliberately left uncommitted — do not fold them into
+policy commits.
+
+---
+
+## 3. The finding that invalidates every run so far
+
+**There is no CAT baseline. There never was one.**
+
+The number that drove all the work — "CAT baseline 81.2% / 85.4%, the bar to
+beat" — was this line in `train_order_policy.py`:
+
+```python
+cat_top1 = float((val["target"] == 0).mean())   # mislabelled "CAT baseline"
+```
+
+`target` is `best_idx`, so this is the **majority-class rate of the label**:
+how often the engine's *full* ordering pipeline — TT move (scored 2e9),
+killers, countermove, history, **and** CAT — already had the best move first.
+No CAT code runs in the trainer. `build_dataset.py` prints the identical
+statistic honestly as `best_idx top1`.
+
+**It is also unreachable by construction.** The net emits one score per action
+(209 outputs); slot ordering is applied *afterwards* by
+`logits.gather(1, top)`. The net never observes which action sits in slot 0,
+so "always answer slot 0" — the predictor that scores 85.4% — is outside its
+hypothesis space. The `--min-val-acc 0.80` gate therefore failed every run
+regardless of quality.
+
+### What this voids
+
+- **"FC256 and FC512 both plateau at ~65%, so the architecture is the
+  bottleneck."** Unfounded. They converge to the same place because that is
+  roughly where *board-only information* runs out, not where the architecture
+  does. Width was already ruled out (2× params bought 0.6 points); depth was
+  the wrong next experiment.
+- **All three run results.** None of the runs finished — there is no
+  `metrics.json` in any run directory, meaning all were killed by hand, not
+  stopped by `--patience`. "Plateaued at epoch 49" is a human reading a curve.
+
+### What survives
+
+65% top-1 with `mean_rank_distance` 0.63 — ranking the search-best move first
+among ≤16 candidates, from the board alone — is a genuinely decent result. It
+was simply never compared against anything meaningful.
+
+### Fixes already applied (commit `ec76101b`)
+
+- `cat_top1` → `label_prior_top1` everywhere; printout relabelled
+- `metrics.json`: `cat_baseline_top1 = None`, `beats_cat = None` (undecidable)
+- `--min-val-acc` default `0.80` → `0.0`
+
+---
+
+## 4. The plan, in order
+
+Do these in sequence. Step 2 before step 1 produces another number with
+nothing valid to compare it against.
+
+### Step 1 — Measure CAT for real  ← START HERE
+
+Score CAT itself over the same stored candidate lists and count how often it
+ranks the search-best move first. One pass over the val split. Needs engine
+code (calling CAT's scorer over a candidate list) — that is why the engine
+branch exists.
+
+This is the **only** number that can say whether the policy is ready to
+replace CAT. Once measured, set `--min-val-acc` to it.
+
+### Step 2 — Give the net the route, not just the field
+
+`policy_encoding.py` plane layout:
+
+```
+0-1    own / opp pawn
+2-3    h-walls / v-walls
+4-5    own / opp wall count (broadcast)
+6      constant 1.0                     <- 81 dead features, bias covers it
+7-8    own / opp BFS distance field
+9-10   ZERO — "intentionally left blank"
+11-12  legal h / v wall slots
+13     scalar (d_opp - d_own) broadcast to 81 cells
+```
+
+The net gets the distance **field** but never the **shortest path**. The
+search-best move is nearly always a pawn step along own shortest path, or a
+wall on the opponent's shortest path. To recover either from planes 7/8 the
+net must compare each cell against its neighbours — i.e. reconstruct board
+adjacency. A flat 2-layer FC over 1134 inputs has no locality prior and must
+learn all 81 adjacencies independently from data. That is a much better
+explanation for the 65% ceiling than "needs a third layer."
+
+Why it is cheap:
+
+- **Zero extra MACs.** Planes 9/10 are already in the 1134 and already
+  multiplied by W1. They just carry zeros today.
+- **Near-free to compute.** A shortest path falls out of an already-finished
+  distance field by descent — step to any neighbour with `d-1`, ~8–16 steps.
+  No second flood. Planes 7/8 already pay for that flood.
+- **Cheaper than CAT**, which does board-wide corridor-heat interpolation
+  (~47% of search time).
+- **Already implemented.** Reuse movegen's existing witness paths:
+  `archive/route-witness-fused` ("one Lee-wave pass gives distance + path +
+  edge filter"), `perf/route-witness-wire`, `perf/straight-line-witness`.
+
+Also worth reclaiming: plane 6 is constant `1.0` (the bias already covers it)
+and plane 13 broadcasts one scalar across 81 cells. Counting 9/10, ~21% of the
+input dimension carries no per-cell information.
+
+### Step 3 — Retrain and compare against the real number
+
+FC256, route planes filled, judged against CAT's measured top-1.
+
+### Step 4 — Wire in and benchmark inference
+
+Only if step 3 wins. Open items:
+
+- `mod.rs` loads **POLO (2-layer) only**. The POL3 3-layer format is defined
+  in Python but has no Rust loader. If a 3-layer net ever wins, that must be
+  written.
+- `score_all` uses naive scalar loops, no SIMD. FC256 is 345K MACs/forward.
+  Benchmark real Rust inference against CAT's ~47% share before believing any
+  estimate.
+
+---
+
+## 5. Key files
+
+| File | Purpose |
+|---|---|
+| `training/tools/policy_head/train_order_policy.py` | The live trainer (FC, cached features, CE+DCG loss, POLO/POL3 export) |
+| `training/tools/policy_head/ORDERING_TRAINING_NOTES.md` | Technical postmortem, bug list, non-negotiables |
+| `training/tools/policy_head/build_dataset.py` | Turso → packed-state corpus, `best_idx` labels |
+| `training/tools/policy_head/policy_encoding.py` | The 14-plane encoder (Python reference) |
+| `training/tools/policy_head/rust_encode.py` | Bridge to engine `encode-features` (fast path) |
+| `training/tools/policy_head/training_coordinator.py` | Run harness + dashboard on :8080 |
+| `engine/src/titanium/policy/order_log.rs` | Alpha-beta ordering capture |
+| `engine/src/titanium/policy/mod.rs` | Rust `SpatialPolicyNet` (POLO loader) |
+| `engine/src/titanium/policy/conv_policy.rs` | **Dead.** Conv head, 20–58× slower on CPU, zero gain |
+| `training/runs/policy_order_fc256_cached/feat_cache/` | Reusable f16 feature cache, 8.4 GB, 3.7M positions |
+
+There are **five** trainers in `policy_head/` (`train_conv_policy`,
+`train_nnue_dist_fields`, `train_order_policy`, `train_policy_head`,
+`train_spatial_policy`). Only `train_order_policy.py` is live. Do not
+resurrect the others by accident.
+
+---
+
+## 6. Rules learned the hard way
+
+1. **The engine tree is for strength only.** Training scaffolding, log dumps,
+   and handoff docs go in `training/`. Engine changes for in-progress
+   experiments never sit on engine `main` — use a feature branch.
+2. **Nothing ships until it beats the incumbent.** The policy does not replace
+   CAT until it out-scores CAT on a measured number.
+3. **A baseline you did not compute is not a baseline.** If a number is
+   printed as "X baseline", find the code that computes X. This whole detour
+   came from a variable rename.
+4. **Commit early.** The entire toolchain sat untracked in a repo with 61
+   untracked paths — one `git clean -fd` from deletion.
+5. **Data lives in Turso only** (`training/data/canonical/labels_turso.db`,
+   table `titanium_order_games_fresh_1s`). No JSON/JSONL/NPZ corpora.
+6. Zero-wall tablebase positions stay excluded (logger and dataset builder).
+7. Checkpoint selection is by ordering quality (top-1, then log rank
+   distance), never by last epoch.
+
+---
+
+## 7. Environment gotchas
+
+```bash
+# Engine build — build.rs HARD-FAILS without BMI2/PEXT. This is deliberate.
+RUSTFLAGS='-C target-cpu=native' cargo check --lib --bins
+```
+
+- `cargo check --all-targets` **fails**: `benches/` and `examples/` carry stale
+  `titanium::path` and `pbff_*_wall_legal` references from the namespace
+  rename. Pre-existing rot, unrelated to policy. Use `--lib --bins`.
+- `engine/dtm/` is a **worktree checkout** of `perf/cert-dtm-score`, now
+  gitignored. Never commit it.
+- Machine has 16 GB RAM. The feature cache is 8.4 GB memory-mapped; watch free
+  memory before starting a run.
+- `training/runs/` is gitignored — checkpoints and caches never get committed.
+
+### Resume training (only after step 1 above)
+
+```powershell
+python training/tools/policy_head/training_coordinator.py --port 8080 -- `
+  --turso-db training/data/canonical/labels_turso.db `
+  --turso-table titanium_order_games_fresh_1s `
+  --min-depth 4 --epochs 60 --batch 8192 --super-chunk 262144 `
+  --hidden 256 --patience 10 --lr 0.05 --tail-weight 0.3 `
+  --torch-threads 8 --out-dir training/runs/policy_order_fc256_route
+```
+
+### Check progress
+
+```bash
+python -c "import json;h=json.load(open('training/runs/<run>/history.json'));[print('ep',e['epoch'],'top1',round(e['val_acc']*100,2)) for e in h]"
+```
+
+---
+
+## 8. Known remaining mess (not yet cleaned — scope was left to the user)
+
+1. ~49 modified files in the parent from earlier sessions, unrelated to
+   ordering policy.
+2. Five competing trainers in `policy_head/` (23 `.py` files total).
+3. `conv_policy.rs` is dead but wired into `search_impl` at ~10 sites plus
+   `wasm.rs` and `uci/session.rs`. Committed deliberately so its removal is
+   one revertible commit.
+4. `benches/` and `examples/` do not compile (see §7).
+5. Disk: `engine/target` 20 GB, feature cache 8.4 GB, 8 stale
+   `policy_order_*` run directories.

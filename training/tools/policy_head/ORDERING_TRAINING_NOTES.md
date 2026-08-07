@@ -1,5 +1,10 @@
 # Move-ordering policy training — postmortem and rules
 
+> **Resuming this work in a new session?** Read
+> `training/docs/POLICY_ORDERING_HANDOFF.md` first — it holds the current
+> project state, branch layout, and the ordered plan. This file is the
+> technical postmortem behind it.
+
 Task, stated once so it is never re-scoped again:
 
 > Titanium's alpha-beta search already orders moves. Capture that ordering,
