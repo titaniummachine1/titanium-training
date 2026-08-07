@@ -241,6 +241,74 @@ outrank pawn progress in midgame. Cheap to A/B once `order-bench` exists.
 
 ---
 
+---
+
+## RESULT — B1 first cut: shape validated, values wrong at the edges
+
+Baseline vs `b1-pawnbase`, depth 6, 1,200 stage-balanced positions.
+
+```
+                  baseline       candidate     change
+     TOTAL      38,615,521      37,936,381    -1.76%
+     early       4,043,693       4,713,562   +16.57%   <- REGRESSION
+       mid       5,224,115       4,454,178   -14.74%
+      late      10,045,559       8,467,038   -15.71%
+   endgame      19,302,154      20,301,603    +5.18%   <- REGRESSION
+
+paired per-position (n=1,200)
+  geometric mean ratio   0.9903
+  median ratio           1.0000
+  fewer nodes            310  (25.8%)
+  more nodes             245  (20.4%)
+  identical              645
+```
+
+**Verdict: do not ship. Keep the mechanism, retune the values.**
+
+Read it as a mixed result, not a win. The headline -1.76% is not worth
+anything: the median ratio is exactly 1.0000, 645 of 1,200 positions are
+untouched, and wins (310) barely outnumber losses (245).
+
+What IS informative is the stage split, because it splits the way the earlier
+measurement predicted:
+
+- **mid -14.7% and late -15.7%** — precisely the buckets where
+  `P(best is wall)` peaked at 32.2% / 29.9%. Trying walls earlier there really
+  does pay, and the effect size is large.
+- **early +16.6% and endgame +5.2%** — the buckets where `P(best is wall)` was
+  20.9% / 11.4%, i.e. below or near base rate. The first-cut constants push
+  walls up there too, and it costs nodes.
+
+So the SHAPE from `ordering_structure.json` is real and reproduces in node
+counts. The magnitudes are wrong at both ends. That is exactly the case for
+B5 (SPSA) rather than more hand-picked constants — and the fit should be per
+stage bucket, since one global scalar cannot be right for four regimes with
+opposite signs.
+
+### CORRECTION: this is not an ordering-only measurement
+
+An earlier note claimed leaving LMR on the old CAT heat isolates the ordering
+effect. **That was wrong.** LMR, late-move pruning and futility all key on
+`ordered_index`, not on CAT heat. Reordering moves changes which ones are
+"late" and therefore which get reduced or pruned.
+
+The evidence is in the run: **426 of 1,200 positions (35.5%) returned a
+different score** at the same fixed depth. In a plain alpha-beta that number
+would be zero.
+
+Consequences:
+
+1. No node-count delta on this engine is attributable to ordering alone. It
+   is ordering **plus** the reduction schedule the new order induces.
+2. Because scores change, node counts cannot be the only gate. A change can
+   cut nodes by reducing moves it should have searched. **Match play is
+   mandatory, not confirmatory.**
+3. If a truly isolated ordering measurement is wanted, it needs a build with
+   LMR/LMP/futility disabled, benched separately. Worth doing once to size how
+   much of the effect is ordering vs reduction.
+
+---
+
 ## Status
 
 - [x] Branch created from engine `main`

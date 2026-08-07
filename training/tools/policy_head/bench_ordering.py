@@ -146,7 +146,46 @@ def main() -> int:
             bn = b["by_stage"][name]["total_nodes"]
             cn = c["by_stage"][name]["total_nodes"]
             print(f"{name:>10}  {bn:>14,}  {cn:>14,}  {(cn - bn) / bn:>8.2%}")
-        print("\nNegative change = FEWER nodes = better ordering.")
+
+        # Totals are dominated by a few huge positions (baseline mean 32,180 vs
+        # median 325), so a paired per-position view is required before
+        # believing any headline percentage.
+        bn_raw = np.fromfile(BENCH_DIR / f"nodes_{base}_d{args.depth}.bin",
+                             dtype=np.uint8).reshape(-1, OUT_LEN)
+        cn_raw = np.fromfile(BENCH_DIR / f"nodes_{cand}_d{args.depth}.bin",
+                             dtype=np.uint8).reshape(-1, OUT_LEN)
+        bnodes = bn_raw[:, :8].copy().view(np.uint64).ravel().astype(np.float64)
+        cnodes = cn_raw[:, :8].copy().view(np.uint64).ravel().astype(np.float64)
+        bscore = bn_raw[:, 8:12].copy().view(np.int32).ravel()
+        cscore = cn_raw[:, 8:12].copy().view(np.int32).ravel()
+        m = (bnodes > 0) & (cnodes > 0)
+        ratio = cnodes[m] / bnodes[m]
+        wins = int((ratio < 1.0).sum())
+        losses = int((ratio > 1.0).sum())
+        ties = int((ratio == 1.0).sum())
+        print(f"\n=== paired per-position (n={int(m.sum()):,}) ===")
+        print(f"  geometric mean ratio   {float(np.exp(np.log(ratio).mean())):.4f}")
+        print(f"  median ratio           {float(np.median(ratio)):.4f}")
+        print(f"  fewer nodes            {wins:,}  ({wins / m.sum():.1%})")
+        print(f"  more nodes             {losses:,}  ({losses / m.sum():.1%})")
+        print(f"  identical              {ties:,}")
+
+        # Score disagreements measure how far the change reaches BEYOND pure
+        # ordering. In a plain alpha-beta they would be zero. They are not zero
+        # here because LMR, late-move pruning and futility all key on
+        # `ordered_index`: reordering moves changes which ones are "late" and
+        # therefore which get reduced or pruned. So a node-count delta is never
+        # attributable to ordering alone while those heuristics are active —
+        # it is ordering PLUS the reduction schedule it induces.
+        disagree = int((bscore[m] != cscore[m]).sum())
+        print(f"\n  score disagreements    {disagree:,} "
+              f"({disagree / m.sum():.1%})")
+        if disagree:
+            print("    -> the change reaches past ordering via ordered_index")
+            print("       (LMR / LMP / futility). Node delta is ordering +")
+            print("       reduction schedule, not ordering alone.")
+
+        print("\nGeometric mean < 1.0 = FEWER nodes = better ordering.")
         print("This is not a strength result. Confirm with match play.")
         return 0
 
