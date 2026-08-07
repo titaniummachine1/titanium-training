@@ -16,8 +16,6 @@ raw captured rows        12,149,724
 unique positions          8,355,926
 after depth>=4 filter     4,373,428
 train / val               3,754,507 / 618,921
-CAT baseline top1              81.2%     <-- the bar to beat
-CAT mean best_idx                1.5
 train best_idx mean              0.8
 train best_idx top1             85.0%
 train best_idx top3             93.9%
@@ -25,6 +23,45 @@ train best_idx top3             93.9%
 
 `best_idx` = where the search's proven-best move sat in the engine's own
 ordered list. `best_idx == 0` means the ordering was already right.
+
+### CAT has never been measured. There is no baseline yet.
+
+Earlier revisions of this file listed "CAT baseline top1 81.2% / 85.4% <- the
+bar to beat". **That number is not CAT.** It is this line in
+`train_order_policy.py`:
+
+```python
+cat_top1 = float((val["target"] == 0).mean())   # mislabelled "CAT baseline"
+```
+
+`target` is `best_idx`, so the number is simply the fraction of validation
+rows whose label is class 0 — the majority-class rate of the label. No CAT
+code runs anywhere in the trainer. `build_dataset.py` prints the identical
+statistic honestly as `best_idx top1`.
+
+Two consequences, both of which invalidated every run so far:
+
+1. `best_idx == 0` means *the whole ordering pipeline* — TT move (scored 2e9),
+   killers, countermove, history, **and** CAT — already had the best move
+   first. Switching the label to `best_idx` fixed bug 3 below but relocated
+   the same search-state leak into the baseline.
+2. The net cannot represent the predictor that scores 85%. It emits one score
+   per action (209) and the slot ordering is applied afterwards by
+   `logits.gather(1, top)`; it never observes which action occupies slot 0.
+   "Always answer slot 0" is outside its hypothesis space, so the 85% target
+   and the `--min-val-acc 0.80` gate are unreachable **by construction**.
+
+So "FC256 and FC512 both plateau at 65%, therefore the architecture is the
+bottleneck" is unfounded — they converge to the same place because that is
+roughly where board-only information runs out, not where the architecture
+does. 65% top-1 (mean_rank_distance 0.63) at ranking the search-best move
+first among <=16 candidates, from the board alone, may already be near the
+achievable limit for this feature set.
+
+**Before another epoch is run:** score CAT itself over the same stored
+candidate lists and count how often it ranks the search-best move first.
+That is the only number that can say whether the policy is ready to replace
+CAT. Until it exists, reset or drop `--min-val-acc`.
 
 ## What actually broke (in order of damage)
 
@@ -122,15 +159,58 @@ All runs use the same 3.7M-position corpus, same loss (CE + DCG tail 0.3),
 same LR (0.05 SGD momentum 0.9), same batch (8192), same feature cache.
 
 ```
-Model        Params    MACs    s/epoch   Best top1   CAT baseline
+Model        Params    MACs    s/epoch   Best top1   label prior
 FC 256       344K      0.34M      67s      64.99%      85.40%
 FC 512       688K      0.69M     101s      65.60%      85.40%
-FC 256/128   350K      0.35M      74s      61.93%*     85.40%  (*epoch 12, still running)
+FC 256/128   350K      0.35M      74s      61.93%      85.40%
 ```
 
-FC256 and FC512 both plateau at ~65% — the 2-layer architecture is the
-bottleneck, not hidden width. FC 256/128 (3-layer) is still running at
-epoch 13 and tracking ahead of FC256 at the same epoch.
+The "85.40%" column is the label prior, NOT a CAT baseline — see the section
+above. It is not a bar the net can reach.
+
+None of these three runs finished. There is no `metrics.json` in any of the
+run directories: all were killed by hand, not stopped by `--patience`. So
+"FC256 plateaued at epoch 49" is a human reading a curve, not a trainer
+verdict, and no gate result was ever produced.
+
+Width is genuinely ruled out (2x the params bought 0.6 points). Depth was the
+wrong next experiment. The open question is the **feature set**, not the
+architecture — see below.
+
+## Next lever: give the net the route, not just the field
+
+`policy_encoding.py` planes:
+
+```
+0-1    own / opp pawn
+2-3    h-walls / v-walls
+4-5    own / opp wall count (broadcast)
+6      constant 1.0                     <- 81 dead features, bias covers it
+7-8    own / opp BFS distance field
+9-10   ZERO — "intentionally left blank"
+11-12  legal h / v wall slots
+13     scalar (d_opp - d_own) broadcast to 81 cells
+```
+
+The net gets the distance *field* but never the *shortest path*. The
+search-best move is nearly always a pawn step along own shortest path or a
+wall on the opponent's shortest path; to recover either from planes 7/8 the
+net must compare each cell against its neighbours, i.e. reconstruct board
+adjacency. A flat 2-layer FC over 1134 inputs has no locality prior and must
+learn all 81 adjacencies independently from data.
+
+Route masks in planes 9/10 cost **zero extra MACs** (the slots are already in
+the 1134 and already multiplied by W1) and are near-free to compute: a
+shortest path falls out of an already-finished distance field by descent
+(step to any neighbour with `d-1`, ~8-16 steps), with no second flood. The
+engine already has this machinery — see branches `archive/route-witness-fused`
+("one Lee-wave pass gives distance + path + edge filter"),
+`perf/route-witness-wire`, `perf/straight-line-witness`. Reusing movegen's
+existing witness paths is strictly cheaper than CAT's board-wide corridor-heat
+interpolation (~47% of search time).
+
+Do this **after** the CAT measurement above, not before — otherwise the result
+is another number with nothing valid to compare it against.
 
 ## Throughput reality (CPU, measured)
 

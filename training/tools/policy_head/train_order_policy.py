@@ -19,7 +19,12 @@ This trainer:
 * uses a 2-layer FC net (NNUE-style), not convolutions;
 * keeps the 24-byte packed states in RAM and encodes features per super-chunk;
 * labels with `best_idx` — where the search's proven-best move sat in the
-  engine's ordered list — which is exactly what CAT's 81.2% baseline measures;
+  engine's ordered list;
+
+NOTE: there is no CAT baseline in this file. The figure previously printed as
+"CAT baseline" was `(best_idx == 0).mean()`, i.e. the label's majority-class
+rate, and it is unreachable by a board-only net by construction. CAT's real
+top-1 on this task has never been measured. See ORDERING_TRAINING_NOTES.md.
 * optimises a hard cross-entropy on that label plus a logarithmically
   discounted (DCG) listwise term over the rest of the ordering;
 * exports in the POLO blob format that the Rust SpatialPolicyNet loads directly.
@@ -265,7 +270,10 @@ def main() -> int:
                     help="FC hidden layer 1 size (engine expects 256 by default)")
     ap.add_argument("--hidden2", type=int, default=0,
                     help="FC hidden layer 2 size (0 = 2-layer POLO, >0 = 3-layer POL3)")
-    ap.add_argument("--min-val-acc", type=float, default=0.80)
+    # Default 0.0: the old 0.80 gate was set against the label prior, which the
+    # net cannot reach by construction, so every run failed it regardless of
+    # quality. Set this explicitly to CAT's measured top-1 once that exists.
+    ap.add_argument("--min-val-acc", type=float, default=0.0)
     ap.add_argument("--torch-threads", type=int, default=8)
     ap.add_argument("--seed", type=int, default=20260807)
     ap.add_argument("--out-dir", type=Path,
@@ -295,8 +303,17 @@ def main() -> int:
 
     train = prepare_split(data, "train")
     val = prepare_split(data, "val")
-    cat_top1 = float((val["target"] == 0).mean())
-    print(f"  CAT ordering baseline on val: {cat_top1:.1%}", flush=True)
+    # NOT a CAT baseline. This is the majority-class rate of the label: how
+    # often the engine's FULL ordering pipeline (TT move, killers, countermove,
+    # history AND CAT) already had the best move first. It is not reachable by
+    # a board-only net -- the net scores actions and never sees which action
+    # sits in slot 0, so "always answer slot 0" is outside its hypothesis
+    # space. Reported for context only; never treat it as a bar to beat.
+    # The real CAT baseline has not been measured yet -- see
+    # ORDERING_TRAINING_NOTES.md.
+    label_prior_top1 = float((val["target"] == 0).mean())
+    print(f"  label prior (best_idx == 0) on val: {label_prior_top1:.1%} "
+          f"-- context only, NOT a CAT baseline", flush=True)
 
     if len(val["target"]) > args.max_val:
         rng = np.random.RandomState(43)
@@ -442,7 +459,7 @@ def main() -> int:
         ep_time = time.time() - t_epoch
         print(f"  epoch {ep+1:>3}  train {train_loss:.4f}  val {val_loss:.4f}  "
               f"top1 {val_top1*100:.2f}%  mean_rank_distance {val_rank:.4f}  "
-              f"(CAT {cat_top1*100:.2f}%)  {ep_time:.0f}s "
+              f"(prior {label_prior_top1*100:.2f}%)  {ep_time:.0f}s "
               f"(train {t_train_total:.0f}s encode {t_encode_total:.0f}s)", flush=True)
 
         entry = {
@@ -451,7 +468,7 @@ def main() -> int:
             "val_loss": val_loss,
             "val_acc": val_top1,
             "mean_rank_distance": val_rank,
-            "cat_top1": cat_top1,
+            "label_prior_top1": label_prior_top1,
             "lr": opt.param_groups[0]["lr"],
             "hidden": args.hidden,
             "params": n_params,
@@ -467,7 +484,7 @@ def main() -> int:
                      train_loss=train_loss, val_loss=val_loss, val_acc=val_top1,
                      best_val_acc=max(best_top1, val_top1),
                      message=(f"epoch {ep+1} top1 {val_top1*100:.2f}% "
-                              f"rank {val_rank:.4f} vs CAT {cat_top1*100:.2f}%"))
+                              f"rank {val_rank:.4f} prior {label_prior_top1*100:.2f}%"))
 
         improved = (
             val_top1 > best_top1 + 1e-6
@@ -489,8 +506,9 @@ def main() -> int:
     metrics = {
         "best_top1": best_top1,
         "best_mean_rank_distance": best_rank,
-        "cat_baseline_top1": cat_top1,
-        "beats_cat": bool(best_top1 > cat_top1),
+        "label_prior_top1": label_prior_top1,
+        "cat_baseline_top1": None,  # unmeasured -- see ORDERING_TRAINING_NOTES.md
+        "beats_cat": None,  # cannot be decided until CAT is actually scored
         "passes_gate": bool(best_top1 >= args.min_val_acc),
         "train_rows": n_train,
         "val_rows": len(val["target"]),
@@ -502,9 +520,9 @@ def main() -> int:
                                                encoding="utf-8")
     write_status(status="done", epoch=len(history), total_epochs=args.epochs,
                  val_acc=best_top1, best_val_acc=best_top1,
-                 message=f"done: best top1 {best_top1*100:.2f}% vs CAT {cat_top1*100:.2f}%")
+                 message=f"done: best top1 {best_top1*100:.2f}% (prior {label_prior_top1*100:.2f}%)")
     print(f"\nBEST top1 {best_top1*100:.2f}%  mean_rank_distance {best_rank:.4f}  "
-          f"CAT {cat_top1*100:.2f}%", flush=True)
+          f"label prior {label_prior_top1*100:.2f}%", flush=True)
     if not metrics["passes_gate"]:
         print(f"QUALITY GATE FAILED: {best_top1:.3f} < {args.min_val_acc:.3f}",
               flush=True)
