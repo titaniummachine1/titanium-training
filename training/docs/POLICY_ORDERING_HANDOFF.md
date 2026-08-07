@@ -172,6 +172,89 @@ without touching the engine again.
 Every captured row qualifies on depth: the dataset filter is `--min-depth 4`
 and `cat_lmr_active` needs only `depth >= 2`.
 
+#### 1c. Built: `cat-order-eval` + `measure_cat_ordering.py`
+
+- `engine/src/main.rs` — `titanium cat-order-eval --input F --output F`
+- `training/tools/policy_head/measure_cat_ordering.py` — the analysis
+
+**Two bugs found in the first version of this measurement. Do not reintroduce
+them.**
+
+**Bug A — CAT scored on an EMPTY board.** The first version built the board
+with `TiBridge::from_game(&g)`. That function replays `g.hist_m`, and
+`titanium_game_from_packed` sets `hist_len = 0` (`packed_state.rs`), so it
+returns `Board::new()` — the empty starting board — for every single row. It
+fails silently: no error, plausible-looking numbers. A 24-byte packed state
+cannot carry a move history. Build the board from the decoded fields instead,
+the same way `parse_packed_board` does (`main.rs:1320`).
+
+The invalid run this produced reported "CAT vs walls top1 12.0%" against a
+7.6% random baseline. **That number is void.** It is recorded here only so
+nobody cites it.
+
+**Bug B — canonical actions are not move ids.** `top_actions` stores the
+output of `order_log::canonical_action_index`, which rotates the board 180°
+when `engine_turn == 1`. Move ids and canonical actions share the 0..208
+layout, so passing one as the other type-checks and runs — it just silently
+scores the wrong move on half the corpus. `action_to_move_id(a, turn)` in
+`main.rs` is the inverse; the input record carries `engine_turn` for it.
+
+#### 1d. STILL REQUIRED before trusting any number: a differential test
+
+The board built from decoded fields uses the **dataset** frame
+(`player0_cell -> pawns[0]`), while in live search `TiBridge` builds the board
+by replaying **engine** move ids through `move_id_to_board`, which applies a
+row flip. These two must be verified equivalent — reasoning about it is not
+enough, and a frame mismatch would again fail silently with plausible numbers.
+
+The test: dump `(packed, engine_turn, candidates, heats)` from a live search
+via `order_log`, run `cat-order-eval` over the same packed states, and assert
+the heats match exactly. Until that passes, treat any output of
+`measure_cat_ordering.py` as unverified.
+
+Cheap partial check available immediately: the `wall_mask` returned by the
+engine must agree with `(81 <= action <= 208)` computed in Python. That
+validates the action decode (bug B) but says nothing about the board frame.
+It is wired into `measure_cat_ordering.py` and currently PASSES on all slots.
+
+#### 1e. First result (200,000 val rows, self-check passing, frame test pending)
+
+```
+corpus shape
+  mean candidates / row          11.56
+  mean wall candidates / row      8.76
+  best move is a WALL            16.4%
+  best move is a PAWN            83.6%   <- CAT never scores these
+
+how often CAT gets to speak
+  walls clearing heat*10>max      6.59 per row
+  best move clears the floor     75.9%
+
+CAT ordering precision
+  CAT vs ALL candidates          top1 27.8%   rank_dist 1.831   (pessimistic)
+  CAT vs WALLS, wall-best rows   top1 15.5%   rank_dist 2.103   (n=32,895)  <- THE BAR
+  ... of which clear the floor   top1 18.1%   rank_dist 1.924   (n=28,046)
+  random-wall baseline           top1  7.6%
+
+for reference, NOT a baseline
+  label prior (best_idx == 0)    85.3%
+```
+
+**CAT ranks the best wall first 15.5% of the time, against 7.6% for random.**
+It is roughly 2x random — real signal, but weak. That is the bar, and it is
+far lower than the 85% the project spent months chasing.
+
+Two further consequences:
+
+- **83.6% of nodes have a pawn best move**, which CAT never scores. Any policy
+  that replaces CAT only needs to be good on the 16.4% wall-best slice; pawn
+  ordering is already handled by distance-to-goal + history.
+- The buggy empty-board version of this run reported 12.0% / 7.6%. The
+  corrected numbers moved materially (15.5% / 18.1%), which is itself evidence
+  the fix mattered. Do not compare against the old figures.
+
+Raw output: `training/docs/cat_ordering_measurement.json`.
+
 ### Step 2 — Give the net the route, not just the field
 
 `policy_encoding.py` plane layout:

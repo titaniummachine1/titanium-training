@@ -1,0 +1,19 @@
+{
+  "rows_scored": 200000,
+  "label_prior_top1": 0.852895,
+  "mean_candidates": 11.56071,
+  "mean_wall_candidates": 8.76322,
+  "rows_best_is_wall": 0.164475,
+  "rows_best_is_pawn": 0.835525,
+  "mean_walls_over_floor": 6.585375,
+  "rows_where_best_clears_floor": 0.759045,
+  "cat_vs_all_top1": 0.277755,
+  "cat_vs_all_rank_distance": 1.8305825479232225,
+  "cat_vs_walls_top1": 0.15543395652834777,
+  "cat_vs_walls_rank_distance": 2.1028832427835313,
+  "cat_vs_walls_rows": 32895,
+  "cat_contested_top1": 0.18148755615774084,
+  "cat_contested_rank_distance": 1.9242309752659432,
+  "cat_contested_rows": 28046,
+  "random_wall_baseline": 0.07632390713102065
+}
