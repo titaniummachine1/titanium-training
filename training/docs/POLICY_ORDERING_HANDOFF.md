@@ -110,13 +110,67 @@ nothing valid to compare it against.
 
 ### Step 1 — Measure CAT for real  ← START HERE
 
-Score CAT itself over the same stored candidate lists and count how often it
-ranks the search-best move first. One pass over the val split. Needs engine
-code (calling CAT's scorer over a candidate list) — that is why the engine
-branch exists.
+#### 1a. WHEN does CAT order moves? (answered from source, 2026-08-07)
 
-This is the **only** number that can say whether the policy is ready to
-replace CAT. Once measured, set `--min-val-acc` to it.
+Read `order_moves_prior` in `search_impl.rs:5744`. CAT's heat affects a move's
+ordering score only when **all** of these hold:
+
+1. the move is a **wall** move — pawn moves never reach CAT, they score
+   `1_000_000 - dist_to_goal*1000 + history`;
+2. it is not the TT move, not `killers[0]`, not the countermove, not
+   `killers[1]` (those are hard-scored 2e9 / 900K / 870K / 850K);
+3. no conv policy net is active (`policy_available` false);
+4. `no_cat` is false;
+5. **`history == 0`** — `move_hist + cont_hist/2` takes priority; CAT only
+   fills in for walls the search has not scored yet;
+6. `cat_prior` is `Some`, and
+7. the heat clears a floor: `heat * 10 > max_heat` (else the move scores 0).
+
+And `cat_prior` is built at **exactly one call site** — `ab()`, gated on
+`cat_lmr_active = !no_cat && depth >= 2 && n > 0` (`search_impl.rs:6338`).
+Every other `order_moves(...)` caller passes `None`. So CAT is not computed at
+depth 0/1 at all.
+
+**Conclusion: CAT is a last-resort tiebreaker for unseen wall moves at
+depth>=2 nodes.** It is not "the move orderer". Its second job is LMR, where
+`attention_ratio = cat_heat / max_wall_impact` (`search_impl.rs:6468`) drives
+reduction decisions.
+
+Note also that CAT's **eval** features (`ws[18]`/`ws[19]`) are already
+disabled — hardcoded 0. The comment at `search_impl.rs:5397` records that
+computing them per leaf was ~2/3 of total search time, so they were decoupled.
+Any "CAT is 47% of search time" figure predates that and should not be reused
+without re-measuring.
+
+#### Why this matters more than the baseline bug
+
+The policy was trained to predict top-1 of the **entire** ordered list — a
+list dominated by TT moves and pawn-progress scores, which CAT never touches.
+CAT's actual job is "rank the walls history hasn't seen yet." The two were
+never measuring the same task, in either direction. Replacing CAT does not
+require predicting `best_idx` over all moves; it requires beating CAT **on
+CAT-eligible wall moves**.
+
+#### 1b. HOW precise is CAT there? (not yet measured)
+
+The right number is conditional: among nodes where CAT is eligible, and where
+the search-best move is one of the walls CAT scores, how often does CAT rank
+it first?
+
+This needs no recapture. CAT heat is a pure function of the board, and the
+corpus already stores the packed state plus the ordered candidate list
+(`order_log.rs:111-127` — packed, turn, depth, ply, node_type, best_action,
+best_idx, n_legal, visits, score_cp, top_actions[16]). Recompute CAT offline
+over the stored candidates.
+
+Proposed: an engine subcommand `cat-order-eval` modelled on the existing
+`encode-features` (see `rust_encode.py` for the file-in/file-out protocol),
+emitting per row: CAT heat per candidate, `max_heat`, and an eligibility flag
+per candidate. Then all the conditional statistics are computable in Python
+without touching the engine again.
+
+Every captured row qualifies on depth: the dataset filter is `--min-depth 4`
+and `cat_lmr_active` needs only `depth >= 2`.
 
 ### Step 2 — Give the net the route, not just the field
 
