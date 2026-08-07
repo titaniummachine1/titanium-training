@@ -747,3 +747,62 @@ prior for an Elo gain, but it is still a prior: LMR changes can cut nodes by
 reducing moves that should have been searched. **The next step is an SPRT via
 `tools/binary_match`, not another optimisation.**
 
+---
+
+# SPRT GATE: REJECTED. -20% nodes bought -24 Elo.
+
+`B1 + CAT_LEVELS=2` vs `main`, 100 games, 10s sudden-death, mirrored openings,
+seed 20260807, separate binaries:
+
+```
+A 46W 1D 53L / 100    score 0.465    Wilson LB 0.370
+point estimate  -24.4 Elo
+95% CI          [-95, +44] Elo
+harness EARLY-STOPPED: candidate could no longer reach 0.500
+```
+
+**Do not ship this.** The candidate that searched 20% fewer nodes and 25% less
+wall-clock at depth 7 plays WORSE.
+
+### What actually happened
+
+This is the classic LMR over-reduction failure and it was predictable from the
+mechanism. Coarsening `attention_ratio` to {0, 0.5, 1} does not make the
+search smarter — it makes it **reduce more aggressively**. Fewer nodes is not
+evidence of efficiency here; it is evidence that moves which should have been
+searched were cut. The engine reaches greater depth on a thinner tree and
+plays worse for it.
+
+Every node-count result in this document should be re-read in that light. A
+node reduction from an LMR-adjacent change is as likely to mean "searching
+less" as "searching better", and only match play can tell the two apart.
+
+### Statistical honesty
+
+100 games is a weak gate: the 95% CI spans [-95, +44] Elo, so this does NOT
+establish -24 Elo. What it does establish is that the candidate is **not
+demonstrably better**, and the harness's own early-stop rule fired because a
+0.500 score became unreachable. For a real verdict this needs 1,000+ games;
+for a decision about shipping, "not better after 100" is already enough to
+stop.
+
+### Confounds not yet ruled out
+
+1. **The arms are stacked.** B1 and CAT_LEVELS=2 were tested together. Either
+   could be the loser; CAT_LEVELS=2 is the bigger node effect and the more
+   likely culprit, but that is a guess until isolated.
+2. **Short clock.** 10s sudden-death. The node gain GREW from -8% at d6 to
+   -20% at d7, so a change that pays off at depth may be under-represented at
+   a fast clock. A 60s re-run is worth doing before the idea is buried.
+
+### The lesson, which is the real deliverable
+
+| measure | says |
+|---|---|
+| corpus top-1 | convergence +, asym 88.1% |
+| node count | B1+q2 -20%, -25% time |
+| **match play** | **-24 Elo, rejected** |
+
+Three layers of proxy, three different answers. Only the last one is the
+objective. **Nothing merges to main on a node count.**
+
