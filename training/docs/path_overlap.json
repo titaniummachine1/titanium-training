@@ -1,0 +1,33 @@
+{
+  "rows": 60000,
+  "pawn_best_rows": 50193,
+  "mean_overlap": 0.26488877117637266,
+  "base_on_opp_path": 0.31402785248939097,
+  "by_race": [
+    {
+      "bucket": "far behind (<=-4)",
+      "rows": 6362,
+      "rate_on_opp_path": 0.1675573718956303
+    },
+    {
+      "bucket": "behind (-3..-1)",
+      "rows": 8809,
+      "rate_on_opp_path": 0.24474968781927575
+    },
+    {
+      "bucket": "level (0)",
+      "rows": 3376,
+      "rate_on_opp_path": 0.3302725118483412
+    },
+    {
+      "bucket": "ahead (1..3)",
+      "rows": 11276,
+      "rate_on_opp_path": 0.36954593827598436
+    },
+    {
+      "bucket": "far ahead (>=4)",
+      "rows": 20370,
+      "rate_on_opp_path": 0.3563082965144821
+    }
+  ]
+}

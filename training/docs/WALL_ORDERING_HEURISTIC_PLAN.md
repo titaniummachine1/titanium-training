@@ -309,6 +309,65 @@ Consequences:
 
 ---
 
+## CONFIRMED — path convergence/divergence is the strongest signal found
+
+Hypothesis: when losing, separate your path from the opponent's; when winning,
+share it, *because a wall on a shared corridor blocks them as much as you*.
+
+Measured over 60,000 positions (50,193 with a pawn best move),
+`analyze_path_overlap.py`, raw: `path_overlap.json`. Rate at which the
+search's best PAWN move lands on a cell inside the opponent's shortest-path
+DAG:
+
+```
+far behind (<=-4)   16.8%
+behind (-3..-1)     24.5%
+level (0)           33.0%
+ahead (1..3)        37.0%
+far ahead (>=4)     35.6%
+base                31.4%   (mean own-path overlap with opponent: 26.5%)
+```
+
+Monotonic, and a **2.2x swing** from far-behind to ahead. The search already
+plays this way; the ordering has no idea. This is a larger and cleaner effect
+than the pawn/wall split that motivated B1.
+
+Why it matters more than the wall work: pawn moves are the best move **83.6%**
+of the time and are currently ranked by raw `dist_to_goal` greed with no
+strategic content whatsoever. This gives them their first discriminator.
+
+Cost: the two shortest-path DAGs come from distance fields already computed in
+`order_moves_prior` (`d0_sq`/`d1_sq`) by descent — the same machinery as QBR's
+`wall_is_tight`, which ORs the two edge sets where overlap ANDs them.
+
+---
+
+## TRAP — "moves walked since start of game" is NOT available
+
+Flagged by the user, and it is real. Two separate problems:
+
+1. **Packed states carry no history.** `titanium_game_from_packed` sets
+   `hist_len = 0` (this is the same fact behind bug A in
+   `POLICY_ORDERING_HANDOFF.md` 1c). So any ply or move-count feature is
+   simply absent offline — it cannot be recovered from the corpus, only read
+   from a live search.
+
+2. **Distance from the start row is not the number of moves walked.** A pawn
+   that advanced, stepped sideways, and was pushed back has walked more moves
+   than its row progress shows. Row progress is a LOWER BOUND on moves walked,
+   never the count. It is only equal if the pawn moved strictly forward every
+   turn.
+
+The counter would only be valid measured from both pawns on their starting
+edge with every move since recorded — which the corpus does not have.
+
+**Use instead:** `walls_placed` (popcount of both wall bitboards) as the stage
+proxy. It is exact, derivable from any position, already used by B1, and needs
+no history. If a true ply counter is ever wanted as a feature, it has to be
+captured into the row at log time, not reconstructed.
+
+---
+
 ## Status
 
 - [x] Branch created from engine `main`
