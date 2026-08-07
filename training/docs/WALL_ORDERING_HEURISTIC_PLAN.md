@@ -640,3 +640,64 @@ input measures the interaction, not the mechanism.
 one of them. `CAT_ENABLED=false` conflated "no CAT heat" with "no v16 LMR";
 only the third arm (`CAT_HEAT_ENABLED=false`, v16 path alive) separated them.
 
+---
+
+# BEST RESULT OF THE SESSION — CAT needs almost no resolution
+
+Question: how much compute does CAT actually need to keep its benefit?
+Answered by quantising `attention_ratio` (CAT heat / max wall heat) to N
+levels at the point LMR consumes it, and measuring nodes.
+
+Depth 6, 1,200 stage-balanced positions, B1 active in all arms:
+
+| CAT_LEVELS | ratio values | nodes | vs full |
+|---|---|---|---|
+| 0 (full precision) | continuous | 37,936,381 | — |
+| 1 | {0, 1} | 37,357,507 | -1.5% |
+| **2** | **{0, 0.5, 1}** | **34,884,751** | **-8.0%** |
+| 4 | {0, .25, .5, .75, 1} | 36,467,771 | -3.9% |
+
+**Three levels beats full precision by 8.0%.** CAT's fine-grained heat is not
+merely unnecessary — it is actively WORSE than a coarse version. Verified by
+re-running: 34,884,751 reproduced exactly.
+
+Against the original baseline (no B1, full CAT) this is **-9.66% nodes**, and
+per stage vs B1-with-full-CAT:
+
+```
+early -13.8%   mid -17.4%   late -29.5%   endgame +4.3%
+```
+
+### Why this matters for the "cheaper CAT" question
+
+If LMR only needs a 3-way distinction — roughly *hot / warm / cold* — then the
+full `build_catv5_heatmaps` propagation is overkill for its one paying
+consumer. A 3-level classifier could plausibly be built from the witness paths
+movegen and eval ALREADY share (`search_impl.rs:4358` extracts witness paths
+from eval's layers for movegen reuse; `cat::build::catv5_witness_paths`
+already exists). That is the cheap-CAT path, and this measurement says the
+information budget it has to hit is tiny.
+
+It also suggests the fine-grained heat carries NOISE that misleads LMR — the
+coarse version wins on nodes, so this is not a speed/accuracy trade.
+
+### Caveat: wall-clock here is NOT trustworthy
+
+Reported times ranged 24-33s across arms with no plausible mechanism (the
+quantiser is two float ops). Some runs shared the machine with cargo builds.
+Node counts are deterministic and reproduced exactly; the timings did not.
+**Any claim about CAT's compute cost needs a controlled timing run** —
+repeated, quiet machine, no concurrent builds.
+
+### Not yet tried
+
+- The **contact/touch-group multiplier** ("walls touching something matter
+  more than free-standing ones") is NOT in this tree. It exists only on
+  `perf/cat-contact-multiplier` ("CAT wall heat scaled by seal-contact groups,
+  +50%/+100%"). Given that 3 levels beats full precision, contact grouping is
+  a good candidate for *being* the 3-level classifier rather than a
+  multiplier on top of a heatmap.
+- Moving contact out of CAT into move ordering directly: still untested, and
+  note the ordering slot is worth 2.4%, so expectations should be low there —
+  its value would be as an LMR input, like the rest of CAT.
+
