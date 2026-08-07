@@ -79,6 +79,8 @@ def main() -> int:
     ap.add_argument("--turso-table", default="titanium_order_games_fresh_1s")
     ap.add_argument("--min-depth", type=int, default=4)
     ap.add_argument("--limit", type=int, default=400_000)
+    ap.add_argument("--progress-sample", type=int, default=40_000,
+                    help="rows to BFS for the race-progress table")
     ap.add_argument("--out", type=Path,
                     default=_REPO / "training/docs/ordering_structure.json")
     args = ap.parse_args()
@@ -142,6 +144,47 @@ def main() -> int:
     out["by_stage"] = bucket_table(
         "P(best is wall) by GAME STAGE (walls placed)", placed, is_wall_best,
         n_wall_cand, stage)
+
+    # --- progress: how far ahead/behind is the mover in the race? ----------
+    # A dynamic ordering would key on this as well as on ammunition, so it has
+    # to be measured, not assumed. BFS per row in Python, so sample.
+    from policy_encoding import decode_packed, dist_field  # noqa: E402
+    prog_n = min(n, args.progress_sample)
+    rng2 = np.random.RandomState(7)
+    psel = np.sort(rng2.choice(n, prog_n, replace=False))
+    d_diff = np.zeros(prog_n, dtype=np.int64)
+    for j, i in enumerate(psel):
+        f = decode_packed(packed[i])
+        d0 = dist_field(0, f["hw"], f["vw"])
+        d1 = dist_field(8, f["hw"], f["vw"])
+        me = int(turn[i])
+        own_f, opp_f = (d0, d1) if me == 0 else (d1, d0)
+        own_p = f["pawn0"] if me == 0 else f["pawn1"]
+        opp_p = f["pawn1"] if me == 0 else f["pawn0"]
+        do, dp = int(own_f[own_p]), int(opp_f[opp_p])
+        d_diff[j] = 0 if (do >= 255 or dp >= 255) else (dp - do)
+
+    pw = is_wall_best[psel]
+    pc = n_wall_cand[psel]
+    out["by_progress"] = bucket_table(
+        f"P(best is wall) by RACE PROGRESS, opp_dist - own_dist (n={prog_n:,})",
+        d_diff, pw, pc,
+        [("far behind (<=-4)", d_diff <= -4),
+         ("behind (-3..-1)", (d_diff >= -3) & (d_diff <= -1)),
+         ("level (0)", d_diff == 0),
+         ("ahead (1..3)", (d_diff >= 1) & (d_diff <= 3)),
+         ("far ahead (>=4)", d_diff >= 4)])
+
+    # --- interaction: mover ammo x opponent ammo --------------------------
+    inter = []
+    for mlo, mhi, mlab in [(1, 1, "mover 1"), (2, 6, "mover 2-6"), (7, 10, "mover 7+")]:
+        for olo, ohi, olab in [(0, 0, "opp 0"), (1, 3, "opp 1-3"), (4, 10, "opp 4+")]:
+            inter.append((f"{mlab} / {olab}",
+                          (mover_walls >= mlo) & (mover_walls <= mhi)
+                          & (opp_walls >= olo) & (opp_walls <= ohi)))
+    out["by_interaction"] = bucket_table(
+        "P(best is wall) by MOVER x OPPONENT ammunition", mover_walls,
+        is_wall_best, n_wall_cand, inter)
 
     both_out = (mover_walls == 0) & (opp_walls == 0)
     out["by_ammo"] = bucket_table(

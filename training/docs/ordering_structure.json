@@ -161,6 +161,101 @@
       "lift": 0.6974729919569602
     }
   ],
+  "by_progress": [
+    {
+      "bucket": "far behind (<=-4)",
+      "rows": 5395,
+      "p_wall_best": 0.2185356811862836,
+      "mean_wall_candidates": 9.648748841519925,
+      "lift": 1.3266697901732196
+    },
+    {
+      "bucket": "behind (-3..-1)",
+      "rows": 7454,
+      "p_wall_best": 0.2196136302656292,
+      "mean_wall_candidates": 10.361416689026026,
+      "lift": 1.333213721448652
+    },
+    {
+      "bucket": "level (0)",
+      "rows": 2773,
+      "p_wall_best": 0.19437432383699965,
+      "mean_wall_candidates": 11.950595023440318,
+      "lift": 1.1799928598391236
+    },
+    {
+      "bucket": "ahead (1..3)",
+      "rows": 9055,
+      "p_wall_best": 0.1541689674213142,
+      "mean_wall_candidates": 9.638431805632248,
+      "lift": 0.9359172403782923
+    },
+    {
+      "bucket": "far ahead (>=4)",
+      "rows": 15323,
+      "p_wall_best": 0.11995040135743654,
+      "mean_wall_candidates": 6.6606408666710175,
+      "lift": 0.7281857723929976
+    }
+  ],
+  "by_interaction": [
+    {
+      "bucket": "mover 1 / opp 0",
+      "rows": 53198,
+      "p_wall_best": 0.19021391781645927,
+      "mean_wall_candidates": 13.242866273168165,
+      "lift": 1.1598056023685819
+    },
+    {
+      "bucket": "mover 1 / opp 1-3",
+      "rows": 35008,
+      "p_wall_best": 0.1003199268738574,
+      "mean_wall_candidates": 13.229861745886655,
+      "lift": 0.6116882221508941
+    },
+    {
+      "bucket": "mover 1 / opp 4+",
+      "rows": 3121,
+      "p_wall_best": 0.21659724447292533,
+      "mean_wall_candidates": 12.8776033322653,
+      "lift": 1.3206746408519576
+    },
+    {
+      "bucket": "mover 2-6 / opp 0",
+      "rows": 48930,
+      "p_wall_best": 0.303596975270795,
+      "mean_wall_candidates": 13.15585530349479,
+      "lift": 1.8511446313880366
+    },
+    {
+      "bucket": "mover 2-6 / opp 1-3",
+      "rows": 67474,
+      "p_wall_best": 0.28571005127901117,
+      "mean_wall_candidates": 13.31635889379613,
+      "lift": 1.7420813467821783
+    },
+    {
+      "bucket": "mover 2-6 / opp 4+",
+      "rows": 40735,
+      "p_wall_best": 0.3250030686142138,
+      "mean_wall_candidates": 12.848115870872714,
+      "lift": 1.9816656115009528
+    },
+    {
+      "bucket": "mover 7+ / opp 1-3",
+      "rows": 959,
+      "p_wall_best": 0.3357664233576642,
+      "mean_wall_candidates": 13.412930135557874,
+      "lift": 2.047293822491169
+    },
+    {
+      "bucket": "mover 7+ / opp 4+",
+      "rows": 17708,
+      "p_wall_best": 0.20335441608312627,
+      "mean_wall_candidates": 12.644172125592952,
+      "lift": 1.239928149038909
+    }
+  ],
   "by_ammo": [
     {
       "bucket": "both out of walls",

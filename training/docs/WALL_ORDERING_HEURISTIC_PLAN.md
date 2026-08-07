@@ -97,11 +97,119 @@ ready-made position set.
 Only then is it worth returning to the policy net, which would have to beat
 whatever this lands at, not the 15.5%.
 
+---
+
+## MEASURED: the pawn-before-wall prior is static, and it should not be
+
+`order_moves_prior` scores a pawn move `1_000_000 - dist*1000 + history`,
+above every wall path (killers 900K/850K, countermove 870K, then butterfly
+history, then CAT heat). **Pawn moves are ordered ahead of walls at every
+node** — no dependence on stage, ammunition, or race position.
+
+Measured on 400K validation rows (`analyze_ordering_structure.py`,
+raw: `ordering_structure.json`). `P(best move is a wall)`, base rate 16.4%:
+
+### By the mover's walls in hand
+
+```
+0 walls  ->  0.0%   (132,867 rows — no wall candidates exist)
+1        -> 15.7%
+2        -> 28.3%
+5        -> 33.7%   <- peak, 2.06x base
+8        -> 14.8%   (opening; the pawn race dominates)
+```
+
+Not monotonic. It peaks around 5 walls and falls off at BOTH ends.
+
+### By game stage (walls placed)
+
+```
+early   (4-7)    20.9%   1.27x
+mid     (8-11)   32.2%   1.96x
+late    (12-15)  29.9%   1.82x
+endgame (16-20)  11.4%   0.70x
+```
+
+### By race progress (`opp_dist - own_dist`, n=40,000)
+
+```
+far behind (<=-4)  21.9%   1.33x
+behind (-3..-1)    22.0%   1.33x
+level (0)          19.4%   1.18x
+ahead (1..3)       15.4%   0.94x
+far ahead (>=4)    12.0%   0.73x
+```
+
+Monotonic: losing the race -> place walls; winning it -> just run.
+
+### By mover x opponent ammunition (the interaction the marginals hid)
+
+```
+mover 1   / opp 0     19.0%   1.16x
+mover 1   / opp 1-3   10.0%   0.61x   <- hold the last wall while opp is armed
+mover 1   / opp 4+    21.7%   1.32x
+mover 2-6 / opp 0     30.4%   1.85x
+mover 2-6 / opp 1-3   28.6%   1.74x
+mover 2-6 / opp 4+    32.5%   1.98x
+mover 7+  / opp 4+    20.3%   1.24x
+```
+
+With one wall left the mover's behaviour flips on whether the opponent is
+still armed: 10.0% when they are, 19.0% when they are not. A model keyed only
+on the mover's own count cannot express that.
+
+### Caveat on the corpus
+
+Endgame-heavy: mean 16.6 walls placed, 288K of 400K rows in the 16-20 bucket.
+That is what drags the base rate to 16.4%. The midgame regime — where the
+signal is strongest — is under-represented relative to how much it matters.
+Re-weight or re-capture before fitting any values to these numbers.
+
+---
+
+## BACKLOG — dynamic, resource-aware move ordering
+
+The design this measurement supports. **Values are to be fitted/tuned, not
+guessed**; the tables above give the shape and the thresholds.
+
+**B1. Make the pawn base score a function, not a constant.**
+Replace the literal `1_000_000` with `pawn_base(mover_walls, opp_walls,
+walls_placed, dist_diff)`. Keep pawns above walls where the data says so
+(0 walls, endgame, far ahead) and lower the gap where it says otherwise
+(2-6 walls in hand, midgame, behind in the race). Pure ordering change, so
+the LMR confound (`attention_ratio`) is avoidable by leaving LMR on the old
+heat for the first A/B.
+
+**B2. Key on BOTH players' wall counts separately, not a combined total.**
+Required by the `mover 1 / opp 0` vs `mover 1 / opp 1-3` flip above.
+
+**B3. Include race progress.** `dist_diff` is already computed in search
+(`d0_sq`/`d1_sq` are right there in `order_moves_prior`), so this is free.
+
+**B4. Game-length / stage term.** `walls_placed` (popcount of both wall
+bitboards) is the cheapest stage proxy and is already in the position. A
+predicted-game-length term is a possible refinement, but stage-by-walls-placed
+should be tried first because it costs one popcount.
+
+**B5. Tune by SPSA, not by hand.** There is prior art on the
+`perf/ordering-policy-spsa` branch. Fit against node count on a stage-balanced
+position set, then confirm with match play.
+
+**Open question worth testing separately:** the ordering *within* the ladder
+may also be wrong, not just the pawn/wall split — e.g. whether killers should
+outrank pawn progress in midgame. Cheap to A/B once `order-bench` exists.
+
+---
+
 ## Status
 
 - [x] Branch created from engine `main`
-- [ ] `order-bench` harness
+- [x] Measured: static pawn-before-wall prior, and where it is wrong (B1-B4
+      thresholds established)
+- [ ] Read `barrier-race/` and `research/qbr_lmr/` for the seal/contact design
+- [ ] `order-bench` harness (depth-bounded, batch, node counts)
 - [ ] Baseline node counts on main
+- [ ] B1: stage/resource-conditional pawn base score
 - [ ] Signal 1: wall-contact / seal potential
 - [ ] Re-measure top-1 + nodes
 - [ ] Match-play strength check
