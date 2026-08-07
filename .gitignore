@@ -186,3 +186,6 @@ training/_w*_*.py
 training/_w*_check.py
 training/data/remote_timing.json
 training/data/benchmarks/
+
+# Local training/build log dumps
+training/logs/

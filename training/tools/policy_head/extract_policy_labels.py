@@ -34,40 +34,28 @@ LABELS_DB = _REPO / "training" / "data" / "canonical" / "labels_train_clean.db"
 POLICY_DIR = _REPO / "training" / "data" / "teacher_dataset_good" / "policies"
 OUT = _REPO / "training" / "data" / "policy_head" / "policy_targets_v1.npz"
 
-# The NNUE accumulator is SIDE-TO-MOVE CANONICAL: for turn 1 the engine reads
-# np_acc1 with NET_MIRC-mirrored pawn squares, so `hidden` always shows the board
-# from the mover's view. Teacher move codes are ABSOLUTE, though -- wall slots are
-# real board squares and PAWN_NORTH is north on the real board.
+# The NNUE accumulator is SIDE-TO-MOVE CANONICAL: one side gets NET_MIRS/NET_MIRC
+# mirrored squares, so `hidden` always shows the board from the mover's view.
+# Teacher move codes are ABSOLUTE, though -- wall slots are real board squares and
+# PAWN_NORTH is north on the real board.
 #
-# Left unfixed, a turn-1 position hands the head a canonical `hidden` and asks it
+# Left unfixed, a mirrored position hands the head a canonical `hidden` and asks it
 # for an absolute code. `hidden` carries no signal for WHICH player is moving, so
 # the head cannot separate the two cases; it learns a blend of "north" and "south"
 # for identical inputs, destroying the signal on half the dataset while the loss
 # curve still looks perfectly reasonable.
 #
-# So mirror the codes for turn 1, exactly as the accumulator already mirrors its
-# input. Both sides then live in one frame and one weight vector per code stays
-# learnable. The engine must apply the same mirror at lookup time.
-NET_MIRS = [(7 - i // 8) * 8 + (7 - i % 8) for i in range(64)]
-
-# 180-degree rotation of the pawn directions (both axes flip).
-_DIR_MIRROR = {
-    128: 129, 129: 128,   # N  <-> S
-    130: 131, 131: 130,   # E  <-> W
-    132: 135, 135: 132,   # NE <-> SW
-    133: 134, 134: 133,   # NW <-> SE
-}
-
-
-def canonical_code(code: int, stm: int) -> int:
-    """Move code in the mover's frame, matching the accumulator's perspective."""
-    if stm == 0:
-        return code
-    if code < 64:
-        return NET_MIRS[code]            # horizontal wall slot
-    if code < 128:
-        return 64 + NET_MIRS[code - 64]  # vertical wall slot
-    return _DIR_MIRROR[code]
+# WHICH SIDE GETS MIRRORED IS NOT THE ONE THE NAME SUGGESTS -- `eval-packed-batch`
+# reports `turn` as the complement of the dataset's side_to_move, so the cache
+# mirrors the stm == 0 rows. That, the measurements behind it, and the structural
+# check that proves it all live in frame.py, which is the single definition.
+from frame import (  # noqa: E402
+    NET_MIRS,
+    DIR_MIRROR as _DIR_MIRROR,
+    canonical_code,
+    validate_codes,
+    print_report,
+)
 
 
 def main() -> int:
@@ -75,6 +63,9 @@ def main() -> int:
     ap.add_argument("--labels-db", type=Path, default=LABELS_DB)
     ap.add_argument("--policy-dir", type=Path, default=POLICY_DIR)
     ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--cache-dir", type=Path,
+                    default=_REPO / "training/data/feature_cache_h64",
+                    help="feature cache the codes are validated against")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
@@ -136,6 +127,34 @@ def main() -> int:
         return 1
 
     key_arr = np.frombuffer(b"".join(keys), dtype=np.uint8).reshape(len(keys), -1)
+
+    # Same structural gate the champion packer uses: a listed wall move must not
+    # already be occupied, and a listed pawn direction must stay on the board.
+    # This is what the previous inverted `canonical_code` would have failed.
+    cache_dir = Path(args.cache_dir)
+    if (cache_dir / "row_position_keys.npy").is_file():
+        rk = np.load(cache_dir / "row_position_keys.npy")
+        kv = lambda a: np.ascontiguousarray(a.astype(np.uint8)).view(
+            np.dtype((np.void, a.shape[1]))).ravel()
+        rv, tv = kv(rk), kv(key_arr)
+        order = np.argsort(rv)
+        pos = np.clip(np.searchsorted(rv[order], tv), 0, len(order) - 1)
+        cand = order[pos]
+        hit = rv[cand] == tv
+        sel = np.flatnonzero(hit)[:50_000]
+        if len(sel):
+            lens = np.diff(np.asarray(offsets, dtype=np.int64))
+            ok, rep = validate_codes(
+                np.concatenate([codes[i] for i in sel]),
+                np.repeat(cand[sel], lens[sel]), cache_dir, label="teacher (canonical)")
+            print_report(rep)
+            if not ok:
+                print("REFUSING to write: codes are not in the accumulator frame.",
+                      file=sys.stderr)
+                return 2
+    else:
+        print(f"  frame check SKIPPED: no row_position_keys.npy in {cache_dir}")
+
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.out,

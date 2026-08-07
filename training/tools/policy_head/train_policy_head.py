@@ -89,6 +89,26 @@ class PolicyHead(nn.Module):
             out = out + plane @ self.s.t()
         return out
 
+    def forward_legal(self, hidden, codes, plane=None):
+        """Score ONLY the listed (legal) codes -- the engine's shape.
+
+        `forward` produces all 136 logits; positions average 55.4 legal moves, so
+        ~59% of that output is discarded. This computes just the rows that are
+        asked for, which is what inference should do.
+
+        Bit-identical to `forward(...).gather(1, codes)` -- same weights, same
+        arithmetic, only fewer of them. The accumulator term was ALREADY
+        per-move in the engine; the saving here is the SPATIAL term, which is a
+        dense 81 -> 136 matvec producing mostly dead outputs.
+        """
+        w = self.w[codes]                                  # (B, M, h)
+        out = torch.einsum("bh,bmh->bm", hidden, w) + self.b[codes]
+        if self.spatial:
+            if plane is None:
+                raise ValueError("spatial head requires the per-cell plane")
+            out = out + torch.einsum("bp,bmp->bm", plane, self.s[codes])
+        return out
+
 
 class ConvPolicyHead(nn.Module):
     """Claustrophobia's policy architecture, scaled down to our budget.
@@ -133,22 +153,51 @@ class ConvPolicyHead(nn.Module):
             out = out + hidden @ self.w.t() + self.b
         return out
 
+    def forward_legal(self, hidden, codes, plane):
+        """Score ONLY the listed (legal) codes. See PolicyHead.forward_legal.
 
-def head_macs(head: nn.Module, h: int, n_moves: int = 130) -> int:
-    """Approximate MACs per ordering call, for budget comparison."""
+        Here the decoder FC (bn*81 -> 136) is the dominant cost and is entirely
+        dense, so skipping dead outputs saves the most of any arm. The tower and
+        bottleneck are per-NODE and unaffected -- they must run regardless.
+        """
+        x = plane.view(plane.shape[0], -1, 9, 9)
+        x = self.bottleneck(self.tower(x)).reshape(plane.shape[0], -1)   # (B, bn*81)
+        out = (torch.einsum("bf,bmf->bm", x, self.fc.weight[codes])
+               + self.fc.bias[codes])
+        if self.hidden:
+            out = out + torch.einsum("bh,bmh->bm", hidden, self.w[codes]) + self.b[codes]
+        return out
+
+
+def head_macs(head: nn.Module, h: int, n_moves: int = 55, legal_only: bool = True) -> int:
+    """Approximate MACs per ordering call, for budget comparison.
+
+    n_moves defaults to 55, the MEASURED mean legal-move count on this corpus
+    (78,269,653 moves / 1,411,901 positions = 55.4). It used to default to 130,
+    which inflated every per-move term ~2.4x and made the deployable heads look
+    far more expensive than they are -- the linear head was reported at ~566
+    MACs/node against CAT's 220 budget when the real figure is ~241.
+
+    legal_only reflects scoring just the legal moves rather than all 136 codes.
+    The per-move terms are legal-only either way; what changes is the DECODER
+    (spatial 81->n_codes, conv fc bn*81->n_codes), which is dense and otherwise
+    computes ~59% dead outputs.
+    """
+    n_codes = N_CODES
+    dec_out = n_moves if legal_only else n_codes
     if isinstance(head, ConvPolicyHead):
         total = 0
         for m in head.tower:
             if isinstance(m, nn.Conv2d):
-                total += 81 * m.in_channels * m.out_channels * 9
-        total += 81 * head.bottleneck[0].in_channels * head.bn
-        total += head.fc.in_features * head.fc.out_features
+                total += 81 * m.in_channels * m.out_channels * 9   # per-node
+        total += 81 * head.bottleneck[0].in_channels * head.bn      # per-node
+        total += head.fc.in_features * dec_out                      # decoder
         if head.hidden:
-            total += n_moves * head.hidden
+            total += n_moves * head.hidden                          # per-move
         return total
-    total = n_moves * h           # per-move dot products
+    total = n_moves * h                                             # per-move
     if getattr(head, "spatial", False):
-        total += 81 * head.s.shape[0]   # one matvec per node
+        total += 81 * dec_out                                       # decoder
     return total
 
 
@@ -363,6 +412,20 @@ def main() -> int:
             plane[i:i + len(sel)] = torch.from_numpy(
                 np.asarray(data[sel][:, 139:hi]).copy())
         print(f"spatial plane loaded -> {tuple(plane.shape)}", flush=True)
+
+    # Truncation silently discards the BOTTOM of each ranking -- exactly the part
+    # move ordering needs, since cost is driven by how far down the best move sits.
+    # Champion targets list every legal move (up to 132), so the 64 default cuts
+    # the tail on most rows unless it is raised.
+    _off = tgt["offsets"]
+    _lens = np.diff(_off)[tidx]
+    _over = int((_lens > args.max_moves).sum())
+    if _over:
+        print(f"WARNING: --max-moves {args.max_moves} truncates {_over:,}/{len(tidx):,} "
+              f"rows ({100*_over/len(tidx):.1f}%); longest row is {int(_lens.max())} moves. "
+              f"The dropped moves are the LOWEST-ranked ones, which is the ranking "
+              f"move ordering depends on. Pass --max-moves {int(_lens.max())}.",
+              flush=True)
 
     codes_np, probs_np, mask_np = build_pack(tgt, tidx, args.max_moves)
     codes = torch.from_numpy(codes_np)

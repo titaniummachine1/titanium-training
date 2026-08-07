@@ -561,7 +561,7 @@ def main() -> int:
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    torch.set_num_threads(max(1, torch.get_num_threads() // 2))
+    torch.set_num_threads(2)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
