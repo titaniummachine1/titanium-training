@@ -40,6 +40,46 @@ The engine already has the machinery, just not wired into ordering heat:
 BFF seal work on `perf/topology-seal-lut-20260713` ("skip BFF when wall cannot
 close a seal"); `barrier-race/` and `research/qbr_lmr/` hold related analysis.
 
+### QBR's tight-wall classifier — the signal we want, never tried for ordering
+
+`research/qbr_lmr/qbr_lmr_extract.rs:52` — "a wall is *tight* if it touches
+either pawn's BFS shortest-path edge set":
+
+```rust
+fn wall_is_tight(&self, wall: Action) -> bool {
+    wall_touches_pawn_shortest_edge(&self.mine, wall)
+        || wall_touches_pawn_shortest_edge(&self.opponent, wall)
+}
+```
+
+Built from `distances_to_row(...).pawn_shortest_edges(...)` — i.e. derived from
+a distance field that has already been computed, by descent. Exactly the cheap
+route-intersection signal (signal 3 above), and exactly what
+`move_impact_heat`'s bare heat lookup lacks.
+
+QBR used it as an LMR **never-reduce gate**. It has never been tried in
+Titanium as an **ordering key**. Titanium already has the inputs in scope:
+`d0_sq`/`d1_sq` are available inside `order_moves_prior`.
+
+### The QBR LMR SPRT rejection is CONFOUNDED — do not treat it as settled
+
+`research/qbr_lmr/README.md` records "REJECT — SPRT H0, n=2000, ~-26 Elo".
+That result tested **QBR LMR layered on top of Titanium's existing move
+ordering**, not QBR LMR as such.
+
+LMR reduces *late* moves. Its value is downstream of ordering quality: if the
+ordering is poor, "late" contains good moves and reductions actively destroy
+them. QBR's own engine reported +55 Elo for the same mechanism with its own
+ordering. So the -26 Elo measures the interaction, not the mechanism.
+
+Two consequences:
+
+1. This is an independent argument for fixing ordering **first** — it gates
+   both the policy net and LMR.
+2. **Re-run the QBR LMR gate after ordering improves.** The frozen A/B
+   definition and SPRT parameters are already written up in that README;
+   reuse them so the two runs are comparable.
+
 ## Candidate signals to add (cheapest first)
 
 1. **Wall-contact / seal potential** — does this slot touch an existing wall or
