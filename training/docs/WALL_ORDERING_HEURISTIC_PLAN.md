@@ -701,3 +701,49 @@ repeated, quiet machine, no concurrent builds.
   note the ordering slot is worth 2.4%, so expectations should be low there —
   its value would be as an LMR input, like the rest of CAT.
 
+---
+
+# ROBUSTNESS — the 3-level gain GROWS with depth (-20% nodes, -25% time at d7)
+
+The depth-6 result rested on one position set at one depth, so it was re-run
+at depth 7 on a fresh sample (800 positions, 200 per stage bucket),
+CAT_LEVELS 0 vs 2, B1 active in both arms:
+
+```
+                     full CAT        3-level      change
+     TOTAL         93,261,531     74,504,028     -20.11%
+     early          6,772,369      5,923,976     -12.53%
+       mid         13,566,882     12,535,285      -7.60%
+      late         24,066,078     17,324,797     -28.01%
+   endgame         48,856,202     38,719,970     -20.75%
+
+  paired: geo-mean 0.9443, 246 better / 140 worse / 414 identical
+  wall-clock: 88.6s -> 66.8s   (-24.6%)
+```
+
+| depth | nodes |
+|---|---|
+| 6 | -8.04% |
+| 7 | **-20.11%** |
+
+**The gain compounds with depth**, which is what a genuine ordering/LMR
+improvement looks like and what a position-set artefact does not. At depth 7
+EVERY stage bucket improves, including the endgame which regressed +4.3% at
+depth 6.
+
+The wall-clock figure is also credible here in a way the depth-6 timings were
+not: these runs are 67-89s rather than 24-33s, so fixed noise matters far
+less, and the direction matches the node counts instead of contradicting them.
+
+**This is the headline result of the session.** It is one compile-time
+constant — quantise `attention_ratio` to {0, 0.5, 1} — and it costs nothing to
+compute.
+
+### Still not done
+
+Nothing here has been strength-tested. Node counts have misled this
+investigation three times. `-20%` nodes at equal or better time is a strong
+prior for an Elo gain, but it is still a prior: LMR changes can cut nodes by
+reducing moves that should have been searched. **The next step is an SPRT via
+`tools/binary_match`, not another optimisation.**
+
