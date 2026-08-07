@@ -441,3 +441,70 @@ still untried as an ordering key.
 - [ ] Signal 1: wall-contact / seal potential
 - [ ] Re-measure top-1 + nodes
 - [ ] Match-play strength check
+
+---
+
+## RESULT — the asymmetric cut is inert in search, and it explains CAT
+
+`asym` ranks the search-best wall first **88.1%** of the time vs CAT's 15.5%.
+Implemented as a two-stage gate (CAT heat picks top-6, exact detour delta
+ranks them) it produced **nothing**.
+
+Isolation build (B1 and the convergence term both disabled, asym only):
+
+```
+     TOTAL      38,615,521      39,049,942    +1.12%
+     early       4,043,693       3,956,415    -2.16%
+       mid       5,224,115       5,259,661    +0.68%
+      late      10,045,559      10,531,712    +4.84%
+   endgame      19,302,154      19,302,154     0.00%
+  paired: geo-mean 0.9958, 1,039 of 1,200 positions IDENTICAL
+```
+
+### ATTRIBUTION CORRECTION
+
+The stacked build (B1 + convergence + asym) showed mid -18.28% / late -12.28%
+and those were reported as asym's. **They are not.** Isolated, asym gives mid
++0.68% and late +4.84%. The mid/late gains belong to **B1**. Likewise the
+early/endgame regressions in the stack are B1's and the convergence term's —
+stage-gating asym changed them by ~0.2pp, which is what proved asym was not
+their cause.
+
+Lesson: never attribute a stacked result to the newest layer. Isolate.
+
+### Why an 88% signal is worth nothing here
+
+1,039 of 1,200 positions were byte-identical, i.e. asym almost never fires.
+It occupies exactly CAT's slot: walls where history is silent, above CAT's
+floor, inside the top-6, in the mid/late stage. And that slot was already
+measured — see `POLICY_ORDERING_HANDOFF.md` 1f: **the best move lands in it
+only 2.4% of the time** (14.7% of wall-best rows).
+
+So the ceiling on ANY improvement to CAT's slot is ~2.4% of nodes, no matter
+how accurate the replacement. 15.5% -> 88.1% inside a 2.4% slot is still ~0.
+
+### What this settles about CAT
+
+CAT is close to dead weight — but **replacing it is not worth doing either**.
+The value, if any, is in *deleting* it and reclaiming its per-node cost, not in
+making it accurate. That is a `--no-cat` A/B on nodes AND wall-clock, not a
+new heuristic. (Note `experiment/no-cat-in-eval` already reported +78 Elo for
+removing the CAT eval plane; this is the ordering/LMR use, which is separate.)
+
+### The law, now confirmed three times
+
+Corpus top-1 accuracy does NOT imply search efficiency:
+
+| signal | corpus top-1 | node effect |
+|---|---|---|
+| convergence | 2.2x monotonic swing | +2.07% (worse) |
+| asymmetric cut | 88.1% vs CAT 15.5% | +1.12% (inert) |
+| B1 pawn base | shape from 400K rows | -1.76%, real in mid/late |
+
+Only B1 — which changes ordering for the **83.6%** of nodes whose best move is
+a pawn — moved anything. Both wall-side signals died, because wall ordering is
+a small slot no matter how well it is done.
+
+**Where the remaining value is: pawn ordering.** That is where the nodes are.
+
+---
