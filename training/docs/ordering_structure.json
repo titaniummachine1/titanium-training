@@ -1,0 +1,194 @@
+{
+  "rows": 400000,
+  "base_p_wall_best": 0.164005,
+  "by_mover_walls": [
+    {
+      "bucket": "mover has 0",
+      "rows": 132867,
+      "p_wall_best": 0.0,
+      "mean_wall_candidates": 0.0,
+      "lift": 0.0
+    },
+    {
+      "bucket": "mover has 1",
+      "rows": 91327,
+      "p_wall_best": 0.15665684846759448,
+      "mean_wall_candidates": 13.225398841525507,
+      "lift": 0.9551955639620406
+    },
+    {
+      "bucket": "mover has 2",
+      "rows": 48918,
+      "p_wall_best": 0.28304509587472915,
+      "mean_wall_candidates": 13.202665685432764,
+      "lift": 1.725832114110723
+    },
+    {
+      "bucket": "mover has 3",
+      "rows": 34923,
+      "p_wall_best": 0.2861724365031641,
+      "mean_wall_candidates": 13.131832889499757,
+      "lift": 1.7449006829253015
+    },
+    {
+      "bucket": "mover has 4",
+      "rows": 27820,
+      "p_wall_best": 0.3208483105679367,
+      "mean_wall_candidates": 13.159849029475197,
+      "lift": 1.956332493326037
+    },
+    {
+      "bucket": "mover has 5",
+      "rows": 23739,
+      "p_wall_best": 0.3372088125026328,
+      "mean_wall_candidates": 13.150132693036776,
+      "lift": 2.0560886101194034
+    },
+    {
+      "bucket": "mover has 6",
+      "rows": 21739,
+      "p_wall_best": 0.30364782188693135,
+      "mean_wall_candidates": 13.011776070656424,
+      "lift": 1.8514546622781702
+    },
+    {
+      "bucket": "mover has 7",
+      "rows": 12697,
+      "p_wall_best": 0.23919035992754195,
+      "mean_wall_candidates": 12.777821532645508,
+      "lift": 1.4584333400051337
+    },
+    {
+      "bucket": "mover has 8",
+      "rows": 5970,
+      "p_wall_best": 0.14840871021775545,
+      "mean_wall_candidates": 12.483417085427135,
+      "lift": 0.904903571340846
+    }
+  ],
+  "by_opp_walls": [
+    {
+      "bucket": "opp has 0",
+      "rows": 200921,
+      "p_wall_best": 0.12429760950821467,
+      "mean_wall_candidates": 6.710149760353572,
+      "lift": 0.7578891467224455
+    },
+    {
+      "bucket": "opp has 1",
+      "rows": 78711,
+      "p_wall_best": 0.14379184612061846,
+      "mean_wall_candidates": 8.880054884323664,
+      "lift": 0.8767528192470867
+    },
+    {
+      "bucket": "opp has 2",
+      "rows": 32315,
+      "p_wall_best": 0.19179947392851618,
+      "mean_wall_candidates": 11.583784620145444,
+      "lift": 1.1694733326942237
+    },
+    {
+      "bucket": "opp has 3",
+      "rows": 24681,
+      "p_wall_best": 0.22673311454155018,
+      "mean_wall_candidates": 12.205097038207528,
+      "lift": 1.382476842422793
+    },
+    {
+      "bucket": "opp has 4",
+      "rows": 19690,
+      "p_wall_best": 0.29085830370746574,
+      "mean_wall_candidates": 12.327120365667852,
+      "lift": 1.773472172845131
+    },
+    {
+      "bucket": "opp has 5",
+      "rows": 16778,
+      "p_wall_best": 0.278459887948504,
+      "mean_wall_candidates": 12.444570270592443,
+      "lift": 1.697874381564611
+    },
+    {
+      "bucket": "opp has 6",
+      "rows": 15920,
+      "p_wall_best": 0.27518844221105526,
+      "mean_wall_candidates": 12.498555276381909,
+      "lift": 1.6779271498494268
+    },
+    {
+      "bucket": "opp has 7",
+      "rows": 9830,
+      "p_wall_best": 0.24181078331637842,
+      "mean_wall_candidates": 12.458392675483214,
+      "lift": 1.4744110442753477
+    },
+    {
+      "bucket": "opp has 8",
+      "rows": 1154,
+      "p_wall_best": 0.31109185441941073,
+      "mean_wall_candidates": 12.567590987868284,
+      "lift": 1.8968437207366282
+    }
+  ],
+  "by_stage": [
+    {
+      "bucket": "early   (4-7)",
+      "rows": 16572,
+      "p_wall_best": 0.2086048756939416,
+      "mean_wall_candidates": 12.529205889452088,
+      "lift": 1.271942170628588
+    },
+    {
+      "bucket": "mid     (8-11)",
+      "rows": 32495,
+      "p_wall_best": 0.3215879366056316,
+      "mean_wall_candidates": 12.89909216802585,
+      "lift": 1.9608422706968178
+    },
+    {
+      "bucket": "late    (12-15)",
+      "rows": 62575,
+      "p_wall_best": 0.2990011985617259,
+      "mean_wall_candidates": 13.072073511785858,
+      "lift": 1.8231224570087856
+    },
+    {
+      "bucket": "endgame (16-20)",
+      "rows": 288358,
+      "p_wall_best": 0.11438905804590127,
+      "mean_wall_candidates": 7.162690128243364,
+      "lift": 0.6974729919569602
+    }
+  ],
+  "by_ammo": [
+    {
+      "bucket": "both out of walls",
+      "rows": 98793,
+      "p_wall_best": 0.0,
+      "mean_wall_candidates": 0.0,
+      "lift": 0.0
+    },
+    {
+      "bucket": "mover out, opp has",
+      "rows": 34074,
+      "p_wall_best": 0.0,
+      "mean_wall_candidates": 0.0,
+      "lift": 0.0
+    },
+    {
+      "bucket": "mover has, opp out",
+      "rows": 102128,
+      "p_wall_best": 0.2445362682124393,
+      "mean_wall_candidates": 13.201178912736957,
+      "lift": 1.4910293479615822
+    },
+    {
+      "bucket": "both have walls",
+      "rows": 165005,
+      "p_wall_best": 0.24622284173206874,
+      "mean_wall_candidates": 13.102536286779188,
+      "lift": 1.501313019310806
+    }
+  ]
+}
