@@ -212,7 +212,40 @@ def main() -> int:
     else:
         lt1, lrank = float("nan"), float("nan")
 
+    # --- THE UNORDERED TAIL -------------------------------------------------
+    # At a COLD node (first visit) the TT is empty and killers/countermove/
+    # history are all silent, so `order_moves_prior` reduces to:
+    #   pawn move -> pawn_base - dist*1000        (always scored)
+    #   wall move -> CAT heat if heat*10 > max_heat, else **0**
+    # Every wall below the floor therefore scores exactly 0. They are not
+    # badly ordered, they are UNORDERED: a block of ties broken by movegen
+    # sequence, which is arbitrary.
+    #
+    # This is the regime a policy could own outright, because nothing else has
+    # an opinion there. Sizing it decides whether that is worth building.
+    cold_zero = is_wall & valid & ~over_floor
+    tail_size = cold_zero.sum(axis=1)
+    best_in_tail = np.take_along_axis(cold_zero, target[:, None], axis=1).ravel()
+    wall_best = target_is_wall
+    n_wall_best = int(wall_best.sum())
+
+    print(f"""
+=== the unordered tail at a COLD node ===
+  mean candidates / row        {float(n_valid.mean()):.2f}
+  mean UNORDERED (score 0)     {float(tail_size.mean()):.2f}   ({float(tail_size.mean() / n_valid.mean()):.1%} of the move list)
+  rows with a non-empty tail   {float((tail_size > 0).mean()):.1%}
+  BEST MOVE IS IN THE TAIL     {float(best_in_tail.mean()):.1%}   <- policy opportunity
+    of wall-best rows only     {float(best_in_tail[wall_best].mean()) if n_wall_best else float('nan'):.1%}   (n={n_wall_best:,})
+  random pick within tail      {float((1.0 / np.maximum(tail_size[best_in_tail], 1)).mean()) if best_in_tail.any() else float('nan'):.1%}
+""", flush=True)
+
     res = {
+        "tail_mean_size": float(tail_size.mean()),
+        "tail_frac_of_movelist": float(tail_size.mean() / n_valid.mean()),
+        "rows_with_tail": float((tail_size > 0).mean()),
+        "best_in_tail": float(best_in_tail.mean()),
+        "best_in_tail_wall_rows": (float(best_in_tail[wall_best].mean())
+                                   if n_wall_best else None),
         "rows_scored": int(n),
         "label_prior_top1": label_prior,
         "mean_candidates": float(n_valid.mean()),

@@ -1,4 +1,9 @@
 {
+  "tail_mean_size": 2.177845,
+  "tail_frac_of_movelist": 0.1883833259375938,
+  "rows_with_tail": 0.51983,
+  "best_in_tail": 0.024245,
+  "best_in_tail_wall_rows": 0.14740842073263413,
   "rows_scored": 200000,
   "label_prior_top1": 0.852895,
   "mean_candidates": 11.56071,

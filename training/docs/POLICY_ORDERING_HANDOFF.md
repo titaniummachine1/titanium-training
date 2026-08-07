@@ -400,3 +400,45 @@ python -c "import json;h=json.load(open('training/runs/<run>/history.json'));[pr
 4. `benches/` and `examples/` do not compile (see §7).
 5. Disk: `engine/target` 20 GB, feature cache 8.4 GB, 8 stale
    `policy_order_*` run directories.
+
+#### 1f. The "unordered tail" is real but nearly worthless (measured)
+
+Idea: at a COLD node the TT is empty and killers/countermove/history are
+silent, so every wall below CAT's floor scores exactly 0 — a block of ties
+broken by movegen order. That regime has NO ordering signal at all, so a
+policy could own it outright without competing with search-proven heuristics.
+It is also the natural place to apply the converge/split principle, which
+failed as a pawn tie-break precisely because it competed with signals that
+already work.
+
+Measured, 200,000 val rows:
+
+```
+mean candidates / row        11.56
+mean UNORDERED (score 0)      2.18   (18.8% of the move list)
+rows with a non-empty tail   52.0%
+BEST MOVE IS IN THE TAIL      2.4%   <- the entire opportunity
+  of wall-best rows only     14.7%   (n=32,895)
+random pick within tail      26.9%
+```
+
+**Verdict: do not build it.** The tail exists — 2.18 moves on half of all
+nodes — but the best move lands there only **2.4%** of the time, and random
+order inside the tail already gets it first 26.9% of the time. A *perfect*
+tail policy would therefore improve first-move accuracy on roughly
+2.4% x (1 - 0.269) ~= **1.75% of nodes**. That is not worth a network, an
+inference budget, and a blob format.
+
+The tail is where the junk moves are. That is why nothing scores them.
+
+CORRECTION: an earlier note cited "the best move fails the floor 24.1% of the
+time" as evidence the tail was large. That figure is computed over ALL rows,
+including the 83.6% whose best move is a PAWN, for which the CAT floor is
+irrelevant. The correct conditional numbers are the 2.4% / 14.7% above.
+
+Where the value actually is, by the same measurements: **wall ordering**.
+16.4% of nodes have a wall best move, and CAT ranks it first only 15.5% of the
+time against a 7.6% random baseline. That is a large, well-populated regime
+with a weak incumbent — unlike the tail, which is a small regime with a
+near-random ceiling.
+
