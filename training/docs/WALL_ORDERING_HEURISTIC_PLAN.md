@@ -368,6 +368,67 @@ captured into the row at log time, not reconstructed.
 
 ---
 
+## RESULT — convergence term: strong correlation, NO node gain. Do not ship.
+
+The path-overlap signal is the strongest correlation found in the corpus
+(2.2x monotonic swing). Implemented as an ordering term — sub-step +-300
+bias for pawn moves landing on the opponent's shortest-path DAG, scaled by
+race position — it **did not pay off**.
+
+`b1-conv` (B1 + convergence) vs baseline, depth 6, 1,200 positions:
+
+```
+     TOTAL      38,615,521      39,415,080    +2.07%   <- WORSE than baseline
+     early       4,043,693       4,784,338   +18.32%
+       mid       5,224,115       4,448,322   -14.85%
+      late      10,045,559       9,432,808    -6.10%
+   endgame      19,302,154      20,749,612    +7.50%
+
+paired: geo-mean 0.9946, median 1.0000, 309 better / 270 worse / 621 same
+```
+
+Against B1 alone the convergence term is a **regression**: geometric mean
+1.0043, and it undid most of B1's best bucket (late went from -15.71% to
+-6.10%).
+
+### The lesson, which is worth more than the change
+
+**A strong correlation with the best move does not imply an ordering gain.**
+The overlap signal genuinely describes how the search plays — 16.8% -> 37.0%
+is not noise. But ordering only pays when it moves a good move *earlier than
+it would otherwise have been tried*. If TT, killers, countermove and history
+already surface those moves, re-ranking them buys nothing and only perturbs
+the reduction schedule.
+
+Every future signal must be validated this way before belief. The corpus can
+say "this correlates"; only `order-bench` can say "this cuts nodes".
+
+### Not measured here
+
+`opp_shortest_path_cells()` runs at every `order_moves_prior` call — an 81-cell
+descent per node. Node counts are blind to that cost. If this term is ever
+revisited, wall-clock must be measured too; on nodes alone it looks free, and
+it is not.
+
+### Before abandoning the idea
+
+Three things could still rescue it, in cost order:
+
+1. **Wrong magnitudes/boundaries.** +-300 and the five race buckets were
+   hand-picked from the corpus rates. SPSA (B5) may find a shape that works.
+2. **Wrong target.** The signal may belong in *evaluation* rather than
+   ordering — "am I safe from being blocked" is a positional fact, not a
+   move-ordering hint.
+3. **Wrong tier.** It is currently a pawn-move tie-break. It may matter more
+   as a WALL signal: prefer walls that cut the opponent's corridor without
+   cutting your own — the asymmetric-cut idea, which is what the overlap
+   measurement really points at.
+
+(3) is the most promising and is closest to QBR's `wall_is_tight`, which is
+still untried as an ordering key.
+
+---
+
 ## Status
 
 - [x] Branch created from engine `main`
