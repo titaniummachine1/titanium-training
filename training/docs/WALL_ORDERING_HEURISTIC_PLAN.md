@@ -508,3 +508,96 @@ a small slot no matter how well it is done.
 **Where the remaining value is: pawn ordering.** That is where the nodes are.
 
 ---
+
+---
+
+# CONCLUSION — move ordering is already near-optimal. Stop here.
+
+Measured on 618,921 validation nodes, where `best_idx` is the rank the
+engine's own ordering gave the search-proven best move:
+
+```
+best_idx < 1    84.6%    <- the best move is ALREADY FIRST
+best_idx < 2    90.9%
+best_idx < 4    95.8%
+best_idx < 8    98.6%
+best_idx >= 16   0.9%    <- the top-16 filter drops almost nothing
+mean best_idx   0.87
+max  best_idx    117
+```
+
+The raw branching factor is large — ~132 legal moves in the opening, worse
+than chess. The ordering already collapses it. A **perfect** orderer could
+only improve the 15.4% of nodes where the best move is not already first, and
+most of those sit at rank 1-3 where alpha-beta hardly pays for it.
+
+**This retro-explains every result in this document.** Nothing was marginal
+because the ideas were bad; everything was marginal because the target is
+saturated.
+
+| arm | corpus signal | node effect |
+|---|---|---|
+| B1 pawn base | shape over 400K rows | **-1.76%** (mid -14.7%, late -15.7%) |
+| convergence | 2.2x monotonic swing | +2.07% |
+| asymmetric cut | 88.1% vs CAT's 15.5% | +1.12% (inert) |
+| B1 stage-gated | — | +7.41% |
+
+### Verdict on the policy network, for move ordering: NO
+
+Not because a net would be weak, but because it would have to beat **84.6%
+top-1** while paying inference at every node. The earlier board-only run
+plateaued at 65% (against a baseline that turned out to be fake). The gap is
+not closeable and the prize is ~15% of nodes at rank 1-3.
+
+### Verdict on CAT: near dead weight, but do not replace it
+
+Its slot holds the best move 2.4% of the time. Improving accuracy inside that
+slot from 15.5% to 88.1% produced +1.12% nodes, i.e. nothing. The only
+remaining question is whether **deleting** it reclaims per-node time — a
+`--no-cat` A/B on nodes AND wall-clock. Not a new heuristic.
+
+### What survives
+
+`B1` (`pawn_ordering_base`) at **-1.76%**, real and reproducible (b1-pawnbase
+and b1-final are byte-identical). It is the only change worth taking to a
+strength gate, and even it is small enough that SPRT may not separate it.
+
+### Where to look instead
+
+Ordering is done. The engine's remaining levers are elsewhere — evaluation,
+LMR/pruning (note the QBR LMR gate is still confounded and worth re-running),
+time management, and the endgame. This document should not be extended with
+more ordering heuristics.
+
+---
+
+## METHODOLOGY — traps this session actually hit
+
+Recorded because each one produced plausible, wrong numbers.
+
+1. **A baseline nobody computed.** "CAT baseline 85.4%" was
+   `(best_idx == 0).mean()` — the label prior, unreachable by construction.
+   Months of runs were graded against it. *If a number is called an X
+   baseline, find the code that computes X.*
+2. **Stacked attribution.** Mid -18.28% / late -12.28% were credited to the
+   newest layer (asym). Isolation showed asym gives +0.68% / +4.84% and the
+   gains were B1's. *Never attribute a stacked result to the last thing you
+   added.*
+3. **Root buckets vs node gating.** `bench_ordering.py` buckets by ROOT stage;
+   `pawn_ordering_base` keys on the CURRENT node's stage. Turning per-bucket
+   numbers into a node-level gate made things 7.41% worse. *A per-bucket
+   table is not a gating rule.*
+4. **Correlation is not efficiency.** Confirmed three times (table above).
+   *Only `order-bench` decides an ordering change.*
+5. **Unconditioned statistics.** "Best move fails CAT's floor 24.1%" was
+   computed over all rows including the 83.6% with a pawn best move, where the
+   floor is irrelevant. Conditioned properly it is 2.4%.
+6. **Node counts are not strength.** 426/1,200 positions returned different
+   scores at fixed depth, because LMR/LMP/futility key on `ordered_index`. No
+   node delta here is ordering-only, and a change can "win" by reducing moves
+   it should have searched. Match play is mandatory.
+7. **Silent-failure bugs.** `TiBridge::from_game` on a packed state yields an
+   EMPTY board (`hist_len = 0`); canonical action indices are not move ids
+   (180-degree rotation when turn == 1). Both compile, run, and produce
+   believable numbers.
+
