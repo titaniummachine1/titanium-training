@@ -34,7 +34,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Queue
@@ -66,6 +66,19 @@ def check_winner(moves: list[str]) -> int | None:
 DEFAULT_OUT = Path(__file__).resolve().parent / "runs" / "v17_vs_v16"
 DEFAULT_STOP = Path(__file__).resolve().parent / "match_v17_vs_v16.stop"
 VALID_TERMINATIONS = frozenset({"goal", "time", "ply_cap"})
+# A move that overruns the budget the engine set for ITSELF is not thinking, it
+# is a stalled process -- almost always this machine being busy with something
+# else. Measured on 4,545 real moves: mean hard overshoot was 850ms UNDER
+# budget and the worst case was 34ms over, while observed stalls ran 20,000ms+
+# over. Any threshold in between separates them cleanly; 2s is ~60x the worst
+# legitimate overshoot.
+#
+# This matters because a stall is otherwise billed as thinking time, the clock
+# hits zero, and the side flags. A gate then reports "this engine is weaker"
+# when what happened is "this machine was busy" -- which is exactly how one
+# 148-game run was misread as -55 Elo.
+STALL_GRACE_MS = 2000.0
+FATAL_TERMINATIONS = frozenset({"engine_dead", "sync_failed", "no_move", "engine_crash"})
 MAX_INVALID_ATTEMPTS_PER_GAME = 3
 
 
@@ -95,6 +108,22 @@ class MatchConfig:
     resume_from: tuple[Path, ...]
     opening_book: Path | None
     no_early_elimination: bool = False
+    tm_sched_a: bool = False
+    tm_sched_b: bool = False
+    pondering_a: bool = False
+    pondering_b: bool = False
+    # Per-side environment overrides, e.g. {"TITANIUM_CAT_LMR_CEILING": "500"}.
+    # One binary, one setting flipped: the cleanest possible A/B.
+    env_a: dict = field(default_factory=dict)
+    env_b: dict = field(default_factory=dict)
+    # Which side gets fresh processes each game: "both", "none", "a" or "b".
+    # Engines retain their transposition table and history for as long as the
+    # process lives, so this decides whether games are independent samples.
+    respawn: str = "both"
+    increment_sec: float = 0.0
+    # When set, every ply uses `go FIXED` (seconds). Clock losses are disabled;
+    # games end by goal or max_plies. Use for fixed-movetime SPRT gates.
+    fixed_movetime_sec: float | None = None
 
 
 def utc_now() -> str:
@@ -136,6 +165,12 @@ _FALLBACK_OPENINGS = (
 
 def _read_dag(path: Path, cap: int) -> tuple[tuple[str, ...], ...]:
     doc = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(doc.get("lines"), list):
+        return tuple(
+            tuple(str(move) for move in row.get("moves", ())[:cap])
+            for row in doc["lines"]
+            if isinstance(row, dict) and row.get("moves")
+        )
     rows = doc["nodesByPly"]
     lines = []
     for depth in range(7, cap + 1):
@@ -150,10 +185,14 @@ def _load_opening_book(
     cap: int, extra_path: Path | None = None
 ) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...]]:
     """Load Claustrophobia roots, then legal deeper DAG prefixes and extras."""
+    # Default to the 39 six-ply lines the arena actually plays. This used to
+    # fall back to human_openings.jsonl (541 lines), so any launcher that did
+    # not set the env silently tested a different position distribution than
+    # every canonical gate -- which is exactly what happened to the DFPN runs,
+    # making them incomparable to everything else.
     human_path = Path(os.environ.get(
         "TITANIUM_CLAUSTRO_OPENINGS",
-        _REPO / "training" / "external_sources" / "claustrophobia" / "repo"
-        / "runs" / "openings" / "human_openings.jsonl",
+        Path(__file__).resolve().parent / "arena_openings_6ply.jsonl",
     ))
     human: set[tuple[str, ...]] = set()
     sources: list[str] = []
@@ -169,9 +208,12 @@ def _load_opening_book(
     except (OSError, json.JSONDecodeError, TypeError):
         pass
 
+    # No DAG expansion by default: merging deeper prefixes that share a 6-ply
+    # root reintroduces 7-12 ply openings the arena never plays. Point at a path
+    # that does not exist, as launch_gate.ps1 does deliberately.
     configured_dag = os.environ.get("TITANIUM_OPENING_BOOK")
     dag_path = Path(configured_dag) if configured_dag else (
-        _REPO / "training" / "data" / "opening_book" / "non_titanium_10ply.json"
+        Path(__file__).resolve().parent / "_no_dag_expansion.json"
     )
     lines = set(human)
     roots = {line[:6] for line in human if len(line) >= 6}
@@ -227,7 +269,13 @@ def preassign_openings(
         high = min(open_plies, book_cap_plies, len(line))
         if min_open_plies > high:
             raise ValueError("opening policy cannot select a depth")
-        depth = pair_rng.randint(min_open_plies, high)
+        center = max(float(min_open_plies), high - 1.0)
+        depth = high
+        for _ in range(32):
+            candidate = int(round(pair_rng.gauss(center, 1.25)))
+            if min_open_plies <= candidate <= high:
+                depth = candidate
+                break
         assignments[pair_idx] = list(line[:depth])
         chosen_indices.append(line_idx)
     return assignments, tuple(chosen_indices)
@@ -240,6 +288,7 @@ def play_clock_game(
     cfg: MatchConfig,
     opening: list[str],
     a_is_p0: bool,
+    on_update: Any | None = None,
 ) -> tuple[str, int, dict[str, float], str, list[str], list[dict[str, Any]]]:
     """Play one game with a hard per-side deadline.
 
@@ -253,6 +302,8 @@ def play_clock_game(
     moves = list(opening)
     ply_log: list[dict[str, Any]] = []
     clock_ms = {"A": cfg.clock_sec * 1000.0, "B": cfg.clock_sec * 1000.0}
+    if on_update is not None:
+        on_update(list(moves), dict(clock_ms), list(ply_log))
 
     for ply in range(len(moves), cfg.max_plies):
         winner = check_winner(moves)
@@ -268,7 +319,7 @@ def play_clock_game(
         sess = sess_a if side_a else sess_b
         tag = "A" if side_a else "B"
 
-        if clock_ms[tag] <= 0.0:
+        if cfg.fixed_movetime_sec is None and clock_ms[tag] <= 0.0:
             return (
                 "B" if side_a else "A",
                 len(moves),
@@ -279,7 +330,7 @@ def play_clock_game(
             )
         if not sess.alive():
             return (
-                "B" if side_a else "A",
+                "draw",
                 len(moves),
                 {k: v / 1000.0 for k, v in clock_ms.items()},
                 "engine_dead",
@@ -288,7 +339,7 @@ def play_clock_game(
             )
         if not sess.sync(moves):
             return (
-                "B" if side_a else "A",
+                "draw",
                 len(moves),
                 {k: v / 1000.0 for k, v in clock_ms.items()},
                 "sync_failed",
@@ -297,13 +348,51 @@ def play_clock_game(
             )
 
         remaining_ms = clock_ms[tag]
-        move_sec = max(0.001, remaining_ms / 1000.0 / 20.0)
+        use_tm = cfg.tm_sched_a if side_a else cfg.tm_sched_b
         t0 = time.perf_counter()
-        detailed = sess.go_detailed(move_sec)
+        if cfg.fixed_movetime_sec is not None:
+            detailed = sess.go_detailed(cfg.fixed_movetime_sec)
+        elif use_tm:
+            detailed = sess.go_remaining_detailed(
+                remaining_ms / 1000.0,
+                cfg.increment_sec,
+            )
+        else:
+            move_sec = max(0.001, remaining_ms / 1000.0 / 20.0)
+            detailed = sess.go_detailed(move_sec)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        clock_ms[tag] = max(0.0, remaining_ms - elapsed_ms)
+        if cfg.fixed_movetime_sec is None:
+            clock_ms[tag] = max(
+                0.0,
+                remaining_ms - elapsed_ms + cfg.increment_sec * 1000.0,
+            )
         mv = detailed.get("bestmove")
         info = detailed.get("info") if isinstance(detailed.get("info"), dict) else {}
+
+        # Stall check. Prefer the engine's own plan for this move; fall back to
+        # the whole remaining clock, which no legitimate move can ever exceed.
+        planned_ms = info.get("allocatedHardMs")
+        if not isinstance(planned_ms, (int, float)) or planned_ms <= 0:
+            planned_ms = remaining_ms
+        if elapsed_ms > planned_ms + STALL_GRACE_MS:
+            ply_log.append({
+                "ply": ply,
+                "side": tag,
+                "move": mv,
+                "think_ms": round(elapsed_ms, 3),
+                "planned_ms": round(float(planned_ms), 3),
+                "overrun_ms": round(elapsed_ms - float(planned_ms), 3),
+                "clock_ms_before": round(remaining_ms, 3),
+                "stall": True,
+            })
+            return (
+                "draw",
+                len(moves),
+                {k: v / 1000.0 for k, v in clock_ms.items()},
+                "engine_stall",
+                moves,
+                ply_log,
+            )
 
         ply_entry: dict[str, Any] = {
             "ply": ply,
@@ -320,16 +409,53 @@ def play_clock_game(
             "white_dist": info.get("whiteDist"),
             "black_dist": info.get("blackDist"),
             "nps": info.get("nps"),
-            "tt_probes": info.get("ttProbes"),
-            "tt_hits": info.get("ttHits"),
-            "tt_hit_rate": info.get("ttHitRate"),
-            "tt_cutoffs": info.get("ttCutoffs"),
-            "tt_stores": info.get("ttStores"),
-            "eval_cache_hits": info.get("evalCacheHits"),
-            "eval_cache_misses": info.get("evalCacheMisses"),
-            "dist_lru_hits": info.get("distLruHits"),
-            "dist_lru_misses": info.get("distLruMisses"),
-            "race_cache_hits": info.get("raceCacheHits"),
+            "qbr_lmr_reductions": info.get("qbrLmrReductions"),
+            "qbr_lmr_researches": info.get("qbrLmrResearches"),
+            "qbr_lmr_reduced_fail_high": info.get("qbrLmrReducedFailHigh"),
+            "stopped_by": info.get("stoppedBy"),
+            "allocated_hard_ms": info.get("allocatedHardMs"),
+            "planned_ms": planned_ms,
+            "overrun_ms": round(elapsed_ms - float(planned_ms), 3),
+            "allocated_soft_ms": info.get("allocatedSoftMs"),
+            "searchable_ms": info.get("searchableMs"),
+            "gate_reserve_ms": info.get("gateReserveMs"),
+            "hard_overshoot_ms": info.get("hardOvershootMs"),
+            "soft_overshoot_ms": info.get("softOvershootMs"),
+            "last_iter_ms": info.get("lastIterMs"),
+            "prev_iter_ms": info.get("prevIterMs"),
+            "best_move_changes": info.get("bestMoveChanges"),
+            # Ranked root moves with scores, as the search ordered them. The
+            # label a move-ordering policy needs: every earlier run logged only
+            # the move finally played, which teaches a choice but not a
+            # distribution over legal moves.
+            "root_moves": info.get("rootMoves"),
+            "partial_iter_used": info.get("partialIterUsed"),
+            "soft_fraction_bp": info.get("softFractionBp"),
+            "tm_sched": use_tm,
+            "sched_move_ms": info.get("schedMoveMs"),
+            "sched_remaining_ms": info.get("schedRemainingMs"),
+            "sched_safety_ms": info.get("schedSafetyMs"),
+            "sched_spendable_ms": info.get("schedSpendableMs"),
+            "sched_reserve_own_moves": info.get("schedReserveOwnMoves"),
+            "sched_geom_ply_lb": info.get("schedGeomPlyLb"),
+            "sched_ply": info.get("schedPly"),
+            # Pondering telemetry (cumulative since last think ended).
+            "ponder_nodes": info.get("ponderNodes"),
+            "ponder_chunks": info.get("ponderChunks"),
+            "ponder_ms": info.get("ponderMs"),
+            # Game-state telemetry for time-management analysis.
+            "walls_p0": info.get("wallsP0"),
+            "walls_p1": info.get("wallsP1"),
+            "pawn_p0": info.get("pawnP0"),
+            "pawn_p1": info.get("pawnP1"),
+            "turn": info.get("turn"),
+            "hist_len": info.get("histLen"),
+            "dist_p0": info.get("distP0"),
+            "dist_p1": info.get("distP1"),
+            "ja_dist_p0": info.get("jaDistP0"),
+            "ja_dist_p1": info.get("jaDistP1"),
+            "min_remaining_plies": info.get("minRemainingPlies"),
+            "wall_diff_side": info.get("wallDiffSide"),
         }
         elapsed = info.get("elapsedMs") or ply_entry.get("elapsed_ms_engine")
         nodes = info.get("nodes")
@@ -357,7 +483,7 @@ def play_clock_game(
             )
         if not mv:
             return (
-                "B" if side_a else "A",
+                "draw",
                 len(moves),
                 {k: v / 1000.0 for k, v in clock_ms.items()},
                 "no_move",
@@ -365,6 +491,8 @@ def play_clock_game(
                 ply_log,
             )
         moves.append(mv)
+        if on_update is not None:
+            on_update(list(moves), dict(clock_ms), list(ply_log))
 
     return (
         "draw",
@@ -391,7 +519,32 @@ class MatchState:
         self.errors = 0
         self.invalid_attempts: dict[int, int] = {}
         self.early_stop_reason: str | None = None
+        self.active_games: dict[int, dict[str, Any]] = {}
         self.started_at = utc_now()
+
+    def update_active(
+        self,
+        game_idx: int,
+        pair_idx: int,
+        a_is_p0: bool,
+        moves: list[str],
+        clocks: dict[str, float],
+        ply_log: list[dict[str, Any]],
+    ) -> None:
+        with self.lock:
+            self.active_games[game_idx] = {
+                "game_idx": game_idx,
+                "pair_idx": pair_idx,
+                "a_is_p0": a_is_p0,
+                "moves": moves,
+                "clocks": {k: v / 1000.0 for k, v in clocks.items()},
+                "ply_log": ply_log[-8:],
+                "updated_at": utc_now(),
+            }
+
+    def clear_active(self, game_idx: int) -> None:
+        with self.lock:
+            self.active_games.pop(game_idx, None)
 
     def record_invalid(self, game_idx: int) -> int:
         with self.lock:
@@ -450,7 +603,21 @@ class MatchState:
                 "errors": self.errors,
                 "engine_a": self.cfg.engine_a,
                 "engine_b": self.cfg.engine_b,
+                # engine_a/engine_b are the module label and are identical on
+                # both sides in an A/B gate, so they cannot identify which build
+                # is playing. The binary name is what actually distinguishes the
+                # adversaries; without it the board claimed "v17 vs v17".
+                "engine_bin_a": (self.cfg.engine_bin_a.name
+                                 if self.cfg.engine_bin_a else "default build"),
+                "engine_bin_b": (self.cfg.engine_bin_b.name
+                                 if self.cfg.engine_bin_b else "default build"),
+                "ponder_a": self.cfg.pondering_a,
+                "ponder_b": self.cfg.pondering_b,
+                "respawn": self.cfg.respawn,
+                "run_name": self.cfg.out_dir.name,
                 "clock_sec": self.cfg.clock_sec,
+                "increment_sec": self.cfg.increment_sec,
+                "fixed_movetime_sec": self.cfg.fixed_movetime_sec,
                 "workers": self.cfg.workers,
                 "shard": {
                     "count": self.cfg.shard_count,
@@ -459,6 +626,7 @@ class MatchState:
                 },
                 "started_at": self.started_at,
                 "updated_at": utc_now(),
+                "active_games": list(self.active_games.values()),
             }
             if self.early_stop_reason is not None:
                 snapshot["early_stop_reason"] = self.early_stop_reason
@@ -555,18 +723,58 @@ def worker_loop(
 ) -> None:
     weights_a = cfg.weights_a if cfg.weights_a is not None else cfg.weights
     weights_b = cfg.weights_b if cfg.weights_b is not None else cfg.weights
-    sess_a = EngineSession(
-        cfg.engine_a,
-        weights_a,
-        threads=cfg.engine_threads,
-        engine_bin=cfg.engine_bin_a,
-    )
-    sess_b = EngineSession(
-        cfg.engine_b,
-        weights_b,
-        threads=cfg.engine_threads,
-        engine_bin=cfg.engine_bin_b,
-    )
+
+    def spawn_engine_a() -> EngineSession:
+        return EngineSession(
+            cfg.engine_a,
+            weights_a,
+            threads=cfg.engine_threads,
+            engine_bin=cfg.engine_bin_a,
+            pondering=cfg.pondering_a,
+            extra_env=cfg.env_a,
+        )
+
+    def spawn_engine_b() -> EngineSession:
+        return EngineSession(
+            cfg.engine_b,
+            weights_b,
+            threads=cfg.engine_threads,
+            engine_bin=cfg.engine_bin_b,
+            pondering=cfg.pondering_b,
+            extra_env=cfg.env_b,
+        )
+
+    def spawn_engines() -> tuple[EngineSession, EngineSession]:
+        """Fresh processes for one game.
+
+        Engines used to be created once per worker and reused for every game it
+        played. Nothing is cleared between games: `position` does not reset the
+        transposition table (entries are hash-keyed, so stale ones simply never
+        match), `reset` only replaces the position, and history/correction
+        tables are aged rather than cleared. With a 39-opening book that repeats,
+        later games were being searched with knowledge cached from earlier ones,
+        which makes the games non-independent and inflates the spread a gate has
+        to see through. Killing the processes is the only way to be certain
+        nothing survives.
+        """
+        return (
+            EngineSession(
+                cfg.engine_a,
+                weights_a,
+                threads=cfg.engine_threads,
+                engine_bin=cfg.engine_bin_a,
+                pondering=cfg.pondering_a,
+            ),
+            EngineSession(
+                cfg.engine_b,
+                weights_b,
+                threads=cfg.engine_threads,
+                engine_bin=cfg.engine_bin_b,
+                pondering=cfg.pondering_b,
+            ),
+        )
+
+    sess_a, sess_b = spawn_engines()
     try:
         while not state.stop.is_set():
             try:
@@ -581,14 +789,79 @@ def worker_loop(
                 work.task_done()
                 break
             game_committed = False
+            # Recycle whichever side is configured to start cold. A side that is
+            # not respawned carries its transposition table and history into the
+            # next game.
+            if cfg.respawn in ("both", "a"):
+                sess_a.close()
+                sess_a = spawn_engine_a()
+            if cfg.respawn in ("both", "b"):
+                sess_b.close()
+                sess_b = spawn_engine_b()
             try:
                 pair_idx = game_idx // 2
                 a_is_p0 = (game_idx % 2) == 0
                 with openings_lock:
                     opening = list(openings_cache[pair_idx])
-                winner, plies, clocks, termination, moves, ply_log = play_clock_game(
-                    sess_a, sess_b, cfg=cfg, opening=opening, a_is_p0=a_is_p0
+                on_update = lambda current_moves, current_clocks, current_log: (
+                    state.update_active(
+                        game_idx,
+                        pair_idx,
+                        a_is_p0,
+                        current_moves,
+                        current_clocks,
+                        current_log,
+                    ),
+                    write_status(cfg, state),
                 )
+                winner, plies, clocks, termination, moves, ply_log = play_clock_game(
+                    sess_a,
+                    sess_b,
+                    cfg=cfg,
+                    opening=opening,
+                    a_is_p0=a_is_p0,
+                    on_update=on_update,
+                )
+                state.clear_active(game_idx)
+                write_status(cfg, state)
+                if termination in FATAL_TERMINATIONS:
+                    crash_side = "A" if winner != "A" else "B"
+                    msg = (
+                        f"\n{'='*72}\n"
+                        f"FATAL: engine crash in game {game_idx} (side {crash_side})\n"
+                        f"  termination={termination}  plies={plies}\n"
+                        f"  opening={opening[:6]}...\n"
+                        f"  Awarding DRAW (not a win). Stopping entire match.\n"
+                        f"{'='*72}\n"
+                    )
+                    print(msg, flush=True)
+                    append_invalid_attempt(
+                        cfg,
+                        {
+                            "game_idx": game_idx,
+                            "pair_idx": pair_idx,
+                            "a_is_p0": a_is_p0,
+                            "reported_winner": winner,
+                            "plies": plies,
+                            "clocks": clocks,
+                            "termination": termination,
+                            "opening": opening,
+                            "moves": moves,
+                            "ply_log": ply_log,
+                            "worker_id": worker_id,
+                            "recorded_at": utc_now(),
+                        },
+                    )
+                    with state.lock:
+                        state.draws += 1
+                        state.errors += 1
+                        state.early_stop_reason = (
+                            f"FATAL engine crash: game {game_idx} side {crash_side} "
+                            f"termination={termination}"
+                        )
+                        state.stop.set()
+                    write_status(cfg, state)
+                    break
                 if termination not in VALID_TERMINATIONS:
                     attempts = state.record_invalid(game_idx)
                     append_invalid_attempt(
@@ -622,12 +895,14 @@ def worker_loop(
                             weights_a,
                             threads=cfg.engine_threads,
                             engine_bin=cfg.engine_bin_a,
+                            pondering=cfg.pondering_a,
                         )
                         sess_b = EngineSession(
                             cfg.engine_b,
                             weights_b,
                             threads=cfg.engine_threads,
                             engine_bin=cfg.engine_bin_b,
+                            pondering=cfg.pondering_b,
                         )
                         work.put(game_idx)
                     write_status(cfg, state)
@@ -669,18 +944,33 @@ def worker_loop(
                         flush=True,
                     )
                     continue
-                attempts = state.record_invalid(game_idx)
+                msg = (
+                    f"\n{'='*72}\n"
+                    f"FATAL: exception in game {game_idx} (worker {worker_id})\n"
+                    f"  error: {exc!r}\n"
+                    f"  Awarding DRAW (not a win). Stopping entire match.\n"
+                    f"{'='*72}\n"
+                )
+                print(msg, flush=True)
                 append_invalid_attempt(
                     cfg,
                     {
                         "game_idx": game_idx,
                         "termination": "exception",
                         "error": repr(exc),
-                        "attempt": attempts,
                         "worker_id": worker_id,
                         "recorded_at": utc_now(),
                     },
                 )
+                with state.lock:
+                    state.draws += 1
+                    state.errors += 1
+                    state.early_stop_reason = (
+                        f"FATAL exception: game {game_idx} worker {worker_id}: {exc!r}"
+                    )
+                    state.stop.set()
+                write_status(cfg, state)
+                break
                 print(
                     f"worker {worker_id} game {game_idx} INVALID exception: {exc}; "
                     f"attempt {attempts}/{MAX_INVALID_ATTEMPTS_PER_GAME}; restarting sessions",
@@ -694,12 +984,14 @@ def worker_loop(
                         weights_a,
                         threads=cfg.engine_threads,
                         engine_bin=cfg.engine_bin_a,
+                        pondering=cfg.pondering_a,
                     )
                     sess_b = EngineSession(
                         cfg.engine_b,
                         weights_b,
                         threads=cfg.engine_threads,
                         engine_bin=cfg.engine_bin_b,
+                        pondering=cfg.pondering_b,
                     )
                     work.put(game_idx)
                 write_status(cfg, state)
@@ -728,6 +1020,8 @@ def parse_args() -> MatchConfig:
     ap.add_argument("--shard-span", type=int, default=17)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--stop-file", type=Path, default=DEFAULT_STOP)
+    ap.add_argument("--env-a", default="", help="per-side env for A, e.g. KEY=VAL,KEY2=VAL2")
+    ap.add_argument("--env-b", default="", help="per-side env for B")
     ap.add_argument("--weights", type=Path, default=None)
     ap.add_argument("--weights-a", type=Path, default=None)
     ap.add_argument("--weights-b", type=Path, default=None)
@@ -738,6 +1032,31 @@ def parse_args() -> MatchConfig:
         "--no-early-elimination",
         action="store_true",
         help="Never stop on a local/shard score; required for adaptive sharded matches",
+    )
+    ap.add_argument(
+        "--tm-sched-a",
+        action="store_true",
+        help="Engine A uses go rem (position-aware clock schedule)",
+    )
+    ap.add_argument(
+        "--tm-sched-b",
+        action="store_true",
+        help="Engine B uses go rem (position-aware clock schedule)",
+    )
+    ap.add_argument("--ponder-a", action="store_true", help="Enable pondering for engine A")
+    ap.add_argument("--ponder-b", action="store_true", help="Enable pondering for engine B")
+    ap.add_argument(
+        "--respawn",
+        choices=("both", "none", "a", "b"),
+        default="both",
+        help="which side restarts fresh each game (engines keep their TT/history while alive)",
+    )
+    ap.add_argument("--increment-sec", type=float, default=0.0, help="Increment credited after each move")
+    ap.add_argument(
+        "--fixed-movetime-sec",
+        type=float,
+        default=None,
+        help="Fixed go TIME_SEC per ply (e.g. 0.05). Disables sudden-death clock losses.",
     )
     ap.add_argument(
         "--resume-from",
@@ -759,6 +1078,12 @@ def parse_args() -> MatchConfig:
         ap.error("--open-plies must be >= --min-open-plies")
     if args.book_cap_plies < 1:
         ap.error("--book-cap-plies must be positive")
+    if args.increment_sec < 0:
+        ap.error("--increment-sec must be non-negative")
+    if args.fixed_movetime_sec is not None and args.fixed_movetime_sec <= 0:
+        ap.error("--fixed-movetime-sec must be positive")
+    if args.fixed_movetime_sec is not None and (args.tm_sched_a or args.tm_sched_b):
+        ap.error("--fixed-movetime-sec is incompatible with --tm-sched-*")
     return MatchConfig(
         engine_a=args.engine_a,
         engine_b=args.engine_b,
@@ -776,6 +1101,8 @@ def parse_args() -> MatchConfig:
         workers=args.workers,
         out_dir=args.out_dir,
         stop_file=args.stop_file,
+        env_a=dict(kv.split("=", 1) for kv in args.env_a.split(",") if "=" in kv),
+        env_b=dict(kv.split("=", 1) for kv in args.env_b.split(",") if "=" in kv),
         weights=args.weights,
         weights_a=args.weights_a,
         weights_b=args.weights_b,
@@ -784,6 +1111,13 @@ def parse_args() -> MatchConfig:
         resume_from=tuple(args.resume_from),
         opening_book=args.opening_book,
         no_early_elimination=args.no_early_elimination,
+        tm_sched_a=args.tm_sched_a,
+        tm_sched_b=args.tm_sched_b,
+        pondering_a=args.ponder_a,
+        pondering_b=args.ponder_b,
+        respawn=args.respawn,
+        increment_sec=args.increment_sec,
+        fixed_movetime_sec=args.fixed_movetime_sec,
     )
 
 
@@ -837,7 +1171,8 @@ def main() -> int:
         f"games={cfg.games}  shard={cfg.shard_offset}+{cfg.shard_span}/{cfg.shard_count}  "
         f"this_shard={len(all_shard_games)}  resumed={len(resumed_rows)}  "
         f"remaining={len(shard_games)}  workers={cfg.workers}  "
-        f"clock={cfg.clock_sec}s/side/game  engines={engine_bins}",
+        f"clock={cfg.clock_sec}s/side/game  inc={cfg.increment_sec}s  "
+        f"fixed_movetime={cfg.fixed_movetime_sec}  engines={engine_bins}",
         flush=True,
     )
     write_status(cfg, state)
