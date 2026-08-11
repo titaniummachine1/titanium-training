@@ -119,20 +119,84 @@ class ExtNet(nn.Module):
     softplus, not a free linear output: the base is a sound lower bound, so a
     negative extension is not merely unlikely, it is impossible. Encoding that in
     the architecture is free and removes a whole class of wrong answers.
+
+    WALLS IN HAND ARE A BUCKET, NOT A SCALAR. `bucket = w_me * 11 + w_opp`, 121
+    cells, embedded and added to the hidden pre-activation. Two scalars -- which
+    is what the reference engine uses, and what this script used first -- force
+    the response to be LINEAR in wall count and additively separable between the
+    two hands. Both are false: we measured that (2,0) and (0,2) disagree on 55%
+    of states, so the interaction is real, and a wall is worth far more as your
+    last than as your ninth.
+
+    The embedding is added to the pre-activation rather than used as an output
+    gain because the activation is a clamp: a per-bucket shift can turn hidden
+    units ON and OFF, which a per-bucket output weight cannot do -- it can only
+    rescale a unit that already fires.
+
+    Zero-initialised, so the model starts exactly where the scalar version does
+    and any change is attributable to the buckets.
     """
 
-    def __init__(self, n_in, hidden=256):
-        super().__init__()
-        self.body = nn.Sequential(
-            nn.Linear(n_in, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, hidden),
-            nn.ReLU(),
-        )
-        self.head = nn.Linear(hidden, 2)
+    N_BUCKETS = 121
 
-    def forward(self, x):
-        return nn.functional.softplus(self.head(self.body(x)))
+    @staticmethod
+    def resolution_map(mode="flat"):
+        """`[w_me][w_opp] -> bucket id`. Returns (table, n_buckets).
+
+        `flat`      121 cells, one per hand pair.
+        `adaptive`  full resolution where walls are scarce, pooled toward the
+                    opening.
+
+        The adaptive map exists because wall VALUE is not uniform across the
+        grid. Your last wall is decisive; your ninth is nearly fungible with your
+        eighth. So the endgame corner deserves individual experts while the
+        opening can share, and the pooling is not a compromise for lack of data
+        -- it matches the shape of the quantity.
+
+        It also happens to fix the sample-floor problem: a flat 121 spends most
+        of its cells where positions are common but wall count barely matters,
+        and starves exactly the cells that decide games.
+        """
+        tbl = np.zeros((11, 11), dtype=np.int64)
+        seen = {}
+        nxt = 0
+        for me in range(11):
+            for op in range(11):
+                total = me + op
+                if total <= 4:
+                    key = (me, op)              # 1:1 -- 15 cells
+                elif total <= 11:
+                    key = (me // 2, op // 2)    # 2x2 pooling
+                else:
+                    key = (min(me // 3, 3), min(op // 3, 3))  # coarse blocks
+                key = (total <= 4, total <= 11) + key
+                if key not in seen:
+                    seen[key] = nxt
+                    nxt += 1
+                tbl[me][op] = seen[key]
+        return tbl, nxt
+
+    def __init__(self, n_in, hidden=256, use_buckets=True, n_buckets=None):
+        super().__init__()
+        self.use_buckets = use_buckets
+        nb = n_buckets or self.N_BUCKETS
+        self.n_buckets = nb
+        self.fc1 = nn.Linear(n_in, hidden)
+        self.fc2 = nn.Linear(hidden, hidden)
+        self.head = nn.Linear(hidden, 2)
+        if use_buckets:
+            self.hand_emb = nn.Embedding(nb, hidden)
+            self.hand_bias = nn.Embedding(nb, 1)
+            nn.init.zeros_(self.hand_emb.weight)
+            nn.init.zeros_(self.hand_bias.weight)
+
+    def forward(self, x, bucket=None):
+        h = torch.relu(self.fc1(x))
+        if self.use_buckets and bucket is not None:
+            h = torch.relu(self.fc2(h) + self.hand_emb(bucket))
+            return nn.functional.softplus(self.head(h) + self.hand_bias(bucket))
+        h = torch.relu(self.fc2(h))
+        return nn.functional.softplus(self.head(h))
 
 
 def main():
@@ -144,6 +208,11 @@ def main():
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--out", default="ext_head.pt")
+    ap.add_argument("--buckets", choices=["flat", "adaptive"], default="flat",
+                    help="flat = 121 cells; adaptive = 1:1 in the endgame, "
+                         "pooled toward the opening")
+    ap.add_argument("--no-buckets", action="store_true",
+                    help="ablate the 121 hand buckets back to two scalars")
     a = ap.parse_args()
 
     torch.manual_seed(0)
@@ -152,12 +221,17 @@ def main():
     total = os.path.getsize(a.labels) // REC
     print(f"{total:,} records available")
 
-    # Tier 0 is written first and tier 1 last, so take from both ends rather
-    # than the head alone -- otherwise the model only ever sees empty hands.
-    half = a.rows // 2
-    d_lo = load(a.labels, half, 0)
-    d_hi = load(a.labels, half, max(0, total - half))
-    d = {k: np.concatenate([d_lo[k], d_hi[k]]) for k in d_lo}
+    # Tier 0 is written first and tier 1 last, so read in CHUNKS spread across
+    # the whole file. Taking the two ends only would sample a handful of
+    # configurations very densely and miss everything between them, which is
+    # exactly the diversity a configuration-level split depends on.
+    n_chunk = 24
+    per = max(1, a.rows // n_chunk)
+    parts = []
+    for i in range(n_chunk):
+        off = int(i * (total - per) / max(1, n_chunk - 1))
+        parts.append(load(a.labels, per, off))
+    d = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
     X, ext, usable, winner, d_win, dtm = build(d)
     print(f"loaded {len(ext):,} rows, {usable.sum():,} usable ({100*usable.mean():.1f}%)")
@@ -167,21 +241,54 @@ def main():
     X, ext = X[usable], ext[usable]
     winner, dtm = winner[usable], dtm[usable]
     turn = d["turn"][usable]
+    w0u, w1u = d["w0"][usable], d["w1"][usable]
+    w_me = np.where(turn == 0, w0u, w1u)
+    w_opp = np.where(turn == 0, w1u, w0u)
+    if a.buckets == "flat":
+        bucket = (w_me * 11 + w_opp).astype(np.int64)
+        n_buckets = 121
+    else:
+        tbl, n_buckets = ExtNet.resolution_map("adaptive")
+        bucket = tbl[w_me, w_opp]
+    present = len(np.unique(bucket))
+    print(f"hand buckets: mode={a.buckets}  {n_buckets} defined, "
+          f"{present} present in data   hands seen: "
+          f"{sorted(set(zip(w_me.tolist(), w_opp.tolist())))[:8]}")
+    if present < 5:
+        print("  NOTE: too few buckets populated to compare bucket schemes; "
+              "this run measures generalisation, not bucketing.")
 
-    # Split by POSITION here is acceptable only because we are testing whether
-    # the residual is learnable at all; a deployment run must split by wall
-    # CONFIGURATION, since all 81x81x2 pawn placements on one board are one
-    # correlated blob and a random split would report a fiction.
-    idx = np.random.permutation(len(ext))
-    cut = int(0.95 * len(idx))
-    tr, va = idx[:cut], idx[cut:]
+    # SPLIT BY WALL CONFIGURATION, not by position.
+    #
+    # All 81x81x2 pawn placements on one board share the same walls, the same
+    # corridors, the same everything the model reads except two pawn cells. A
+    # random position split puts near-identical rows on both sides and reports a
+    # generalisation number that is largely memorisation. Splitting on the board
+    # asks the real question: does this work on walls it has never seen?
+    cfg = (d["hw"][usable].astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ d["vw"][
+        usable
+    ].astype(np.uint64)
+    uniq = np.unique(cfg)
+    np.random.shuffle(uniq)
+    n_val_cfg = max(1, int(0.10 * len(uniq)))
+    val_cfg = set(uniq[:n_val_cfg].tolist())
+    is_val = np.fromiter((c in val_cfg for c in cfg.tolist()), dtype=bool, count=len(cfg))
+    tr = np.flatnonzero(~is_val)
+    va = np.flatnonzero(is_val)
+    print(
+        f"split by configuration: {len(uniq):,} boards -> "
+        f"{len(uniq)-n_val_cfg:,} train / {n_val_cfg:,} val   "
+        f"({len(tr):,} / {len(va):,} rows)"
+    )
 
     Xt = torch.from_numpy(X)
     et = torch.from_numpy(ext)
     # The exact target belongs to the winner's head.
     wt = torch.from_numpy((winner == turn).astype(np.int64))
 
-    net = ExtNet(X.shape[1], a.hidden)
+    bt = torch.from_numpy(bucket)
+    net = ExtNet(X.shape[1], a.hidden, use_buckets=not a.no_buckets,
+                 n_buckets=n_buckets)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     n_par = sum(p.numel() for p in net.parameters())
     print(f"model: {X.shape[1]} -> {a.hidden} -> {a.hidden} -> 2   ({n_par:,} params)")
@@ -198,7 +305,7 @@ def main():
         for i in range(0, len(perm), a.batch):
             b = perm[i : i + a.batch]
             xb, eb, wb = Xt[b], et[b], wt[b]
-            pred = net(xb)
+            pred = net(xb, bt[b])
             # Supervise only the winner's head: the loser never arrives under
             # optimal play, so it has no exact ply count to regress against.
             pw = pred.gather(1, wb.unsqueeze(1)).squeeze(1)
@@ -210,7 +317,7 @@ def main():
             seen += len(b)
         net.eval()
         with torch.no_grad():
-            pv = net(Xt[va])
+            pv = net(Xt[va], bt[va])
             pwv = pv.gather(1, wt[va].unsqueeze(1)).squeeze(1)
             mae = torch.abs(pwv - et[va]).mean().item()
             within1 = (torch.abs(pwv - et[va]) < 0.5).float().mean().item()
@@ -218,7 +325,17 @@ def main():
               f"val MAE {mae:.4f} plies  exact(+-0.5) {100*within1:.1f}%  "
               f"({time.time()-t0:.0f}s)")
 
-    torch.save({"state": net.state_dict(), "n_in": X.shape[1], "hidden": a.hidden}, a.out)
+    torch.save(
+        {
+            "state": net.state_dict(),
+            "n_in": X.shape[1],
+            "hidden": a.hidden,
+            "use_buckets": not a.no_buckets,
+            "n_buckets": n_buckets,
+            "bucket_mode": a.buckets,
+        },
+        a.out,
+    )
     print(f"\nsaved {a.out}")
     print(f"MAE improvement over pure race: {base_mae:.4f} -> {mae:.4f} plies "
           f"({100*(1-mae/base_mae):.1f}% reduction)")
