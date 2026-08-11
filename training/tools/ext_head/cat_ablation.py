@@ -37,12 +37,34 @@ from train_extension import ExtNet, build, load
 REC = 28
 
 
-def fetch_cat(packed_rows, engine, chunk=20000):
-    """Run the engine's CAT batch over these packed states.
+CAT_REC = 405
 
-    Input is `u32 row + 24-byte packed`, which is exactly the label record's
-    prefix, so no re-encoding of the position is needed and there is no chance of
-    the two disagreeing about what position a row refers to.
+
+def load_cat(path, limit, skip=0):
+    """Read the CAT sidecar: 5 planes x 81 cells, u8, row-aligned to the labels.
+
+    Written by `tblabels --cat`, natively -- about 6 us per position against
+    6.5 ms through the JSON batch command, which is what made including CAT by
+    default affordable at all.
+
+    Scaling mirrors the writer: witness fields are raw u8, propagated_p0/p1 were
+    divided by 4 and the combined field by 8 to fit a byte. They are a diffusion
+    field, so range matters more than precision.
+    """
+    raw = np.fromfile(path, dtype=np.uint8, count=limit * CAT_REC, offset=skip * CAT_REC)
+    raw = raw[: (len(raw) // CAT_REC) * CAT_REC].reshape(-1, CAT_REC).astype(np.float32)
+    out = np.empty_like(raw)
+    out[:, 0:162] = raw[:, 0:162] / 4.0        # witness p0, p1
+    out[:, 162:324] = raw[:, 162:324] / 50.0   # propagated p0, p1
+    out[:, 324:405] = raw[:, 324:405] / 50.0   # propagated combined
+    return out
+
+
+def fetch_cat(packed_rows, engine, chunk=20000):
+    """LEGACY: CAT via the engine's JSON batch command.
+
+    Kept only for spot-checking the sidecar against the engine's own output.
+    Far too slow for a real corpus -- 6.5 ms per position against 6 us.
     """
     n = len(packed_rows)
     out = np.zeros((n, 405), dtype=np.float32)
@@ -136,7 +158,7 @@ def main():
     d = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     packed = np.concatenate(packed)
 
-    X, ext, usable, winner, d_win, dtm = build(d)
+    X, ext, usable, winner, d_win, dtm, _lm = build(d)
     X, ext = X[usable], ext[usable]
     winner = winner[usable]
     turn = d["turn"][usable]

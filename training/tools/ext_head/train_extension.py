@@ -85,7 +85,31 @@ def build(d):
     # arrival_ply: the mover steps at plies 1,3,5..., the waiter at 2,4,6...
     free = 2 * d_win - win_is_stm.astype(np.int64)
     ext = dtm - free
-    usable = decisive & (d_win < 200) & (ext >= 0)
+
+    # THE LOSER IS NOT DISCARDED.
+    #
+    # The eval is a DIFFERENCE of two arrival times, so a head that is never
+    # trained makes the whole quantity meaningless however good the other head
+    # is -- you cannot tell who is ahead from one side of a subtraction.
+    #
+    # The loser has no exact arrival: under optimal play they never reach goal.
+    # But that IS information, and it is one-sided. They demonstrably do not
+    # arrive before the game ends, so
+    #
+    #     arrival_loser > dtm   =>   ext_loser >= dtm + 1 - free_loser
+    #
+    # which is a censored observation, not a missing one. It is supervised with a
+    # hinge that penalises only predictions BELOW the bound and leaves everything
+    # above it free -- no fabricated target, and the information still used.
+    #
+    # When free_loser already exceeds dtm the bound goes negative and the hinge
+    # is vacuous, which correctly encodes "this row says nothing about the loser".
+    loser_is_stm = ~win_is_stm
+    d_lose = np.where(winner == 0, d["d1"], d["d0"])
+    free_lose = 2 * d_lose - loser_is_stm.astype(np.int64)
+    ext_lose_min = dtm + 1 - free_lose
+
+    usable = decisive & (d_win < 200) & (d_lose < 200) & (ext >= 0)
 
     bits = np.unpackbits(
         np.stack([d["hw"], d["vw"]]).T.copy().view(np.uint8).reshape(n, 16),
@@ -110,7 +134,15 @@ def build(d):
     ).astype(np.float32)
 
     X = np.concatenate([pawn, bits, scal], axis=1)
-    return X, ext.astype(np.float32), usable, winner, d_win, dtm
+    return (
+        X,
+        ext.astype(np.float32),
+        usable,
+        winner,
+        d_win,
+        dtm,
+        ext_lose_min.astype(np.float32),
+    )
 
 
 class ExtNet(nn.Module):
@@ -233,12 +265,13 @@ def main():
         parts.append(load(a.labels, per, off))
     d = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
-    X, ext, usable, winner, d_win, dtm = build(d)
+    X, ext, usable, winner, d_win, dtm, ext_lose_min = build(d)
     print(f"loaded {len(ext):,} rows, {usable.sum():,} usable ({100*usable.mean():.1f}%)")
     print(f"extension: mean {ext[usable].mean():.3f}  max {ext[usable].max():.0f}  "
           f"zero {100*(ext[usable]==0).mean():.1f}%")
 
     X, ext = X[usable], ext[usable]
+    ext_lose_min = ext_lose_min[usable]
     winner, dtm = winner[usable], dtm[usable]
     turn = d["turn"][usable]
     w0u, w1u = d["w0"][usable], d["w1"][usable]
@@ -287,6 +320,10 @@ def main():
     wt = torch.from_numpy((winner == turn).astype(np.int64))
 
     bt = torch.from_numpy(bucket)
+    lm = torch.from_numpy(ext_lose_min)
+    informative = (ext_lose_min > 0).mean()
+    print(f"loser bound is informative on {100*informative:.1f}% of rows "
+          f"(elsewhere the loser was already slower than the game was long)")
     net = ExtNet(X.shape[1], a.hidden, use_buckets=not a.no_buckets,
                  n_buckets=n_buckets)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
@@ -306,10 +343,14 @@ def main():
             b = perm[i : i + a.batch]
             xb, eb, wb = Xt[b], et[b], wt[b]
             pred = net(xb, bt[b])
-            # Supervise only the winner's head: the loser never arrives under
-            # optimal play, so it has no exact ply count to regress against.
             pw = pred.gather(1, wb.unsqueeze(1)).squeeze(1)
-            loss = nn.functional.huber_loss(pw, eb, delta=2.0)
+            pl = pred.gather(1, (1 - wb).unsqueeze(1)).squeeze(1)
+            # Winner: exact regression. Loser: one-sided hinge against the
+            # censored bound, so it is pushed up to where it must be and left
+            # alone above that.
+            loss = nn.functional.huber_loss(pw, eb, delta=2.0) + torch.relu(
+                lm[b] - pl
+            ).mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -319,11 +360,15 @@ def main():
         with torch.no_grad():
             pv = net(Xt[va], bt[va])
             pwv = pv.gather(1, wt[va].unsqueeze(1)).squeeze(1)
+            plv = pv.gather(1, (1 - wt[va]).unsqueeze(1)).squeeze(1)
             mae = torch.abs(pwv - et[va]).mean().item()
             within1 = (torch.abs(pwv - et[va]) < 0.5).float().mean().item()
+            # How often the loser head respects its bound. This is the check that
+            # the difference -- the actual eval -- means anything.
+            viol = (plv < lm[va]).float().mean().item()
         print(f"epoch {ep+1}/{a.epochs}  train {tot/seen:.4f}  "
               f"val MAE {mae:.4f} plies  exact(+-0.5) {100*within1:.1f}%  "
-              f"({time.time()-t0:.0f}s)")
+              f"loser-bound violated {100*viol:.1f}%  ({time.time()-t0:.0f}s)")
 
     torch.save(
         {
