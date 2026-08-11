@@ -46,6 +46,24 @@ import torch
 import torch.nn as nn
 
 REC = 28
+DELAY_REC = 4
+
+
+def load_delay(path, limit, skip=0):
+    """Per-player arrival from the delay game: 2 x u16 LE, row-aligned to labels.
+
+    This is DISTANCE TO GOAL, not distance to mate. It answers "how long until
+    THIS pawn gets home if the opponent spends everything on stopping it", which
+    is defined for both players in every position -- unlike DTM, which counts
+    only the winner's arrival and leaves the losing head with nothing exact to
+    learn from.
+    """
+    raw = np.fromfile(path, dtype=np.uint8, count=limit * DELAY_REC, offset=skip * DELAY_REC)
+    raw = raw[: (len(raw) // DELAY_REC) * DELAY_REC].reshape(-1, 2, 2)
+    a = raw.astype(np.uint16)
+    return (a[:, 0, 0] | (a[:, 0, 1] << 8)).astype(np.int64), (
+        a[:, 1, 0] | (a[:, 1, 1] << 8)
+    ).astype(np.int64)
 
 
 def load(path, limit, skip=0):
@@ -240,6 +258,10 @@ def main():
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--out", default="ext_head.pt")
+    ap.add_argument("--chunks", type=int, default=600)
+    ap.add_argument("--delay", default=None,
+                    help="delay-game sidecar; trains BOTH heads on exact "
+                         "distance-to-goal instead of DTM plus a censored bound")
     ap.add_argument("--buckets", choices=["flat", "adaptive"], default="flat",
                     help="flat = 121 cells; adaptive = 1:1 in the endgame, "
                          "pooled toward the opening")
@@ -257,20 +279,54 @@ def main():
     # the whole file. Taking the two ends only would sample a handful of
     # configurations very densely and miss everything between them, which is
     # exactly the diversity a configuration-level split depends on.
-    n_chunk = 24
+    # Spread the read across MANY small chunks rather than a few dense ones.
+    # Generalisation is bounded by distinct BOARDS, and each board contributes
+    # ~2,000 consecutive rows, so 24 fat chunks sample 24 neighbourhoods while
+    # 600 thin ones sample 600.
+    n_chunk = a.chunks
     per = max(1, a.rows // n_chunk)
-    parts = []
+    parts, dl0, dl1 = [], [], []
     for i in range(n_chunk):
         off = int(i * (total - per) / max(1, n_chunk - 1))
         parts.append(load(a.labels, per, off))
+        if a.delay:
+            x, y = load_delay(a.delay, per, off)
+            dl0.append(x)
+            dl1.append(y)
     d = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    if a.delay:
+        d["arrive0"] = np.concatenate(dl0)
+        d["arrive1"] = np.concatenate(dl1)
 
     X, ext, usable, winner, d_win, dtm, ext_lose_min = build(d)
+
+    # DTG mode: both heads get an EXACT target, one per player, so there is no
+    # winner/loser asymmetry and no censored bound at all.
+    #
+    #   ext_p = arrival_p - free_race_p,  free_race_p = 2*d_p - (p == turn)
+    #
+    # Both are non-negative because the delay game can only be slower than an
+    # unobstructed run, which is what keeps softplus honest.
+    dtg = a.delay is not None
+    if dtg:
+        free0 = 2 * d["d0"] - (d["turn"] == 0).astype(np.int64)
+        free1 = 2 * d["d1"] - (d["turn"] == 1).astype(np.int64)
+        e0 = (d["arrive0"] - free0).astype(np.float32)
+        e1 = (d["arrive1"] - free1).astype(np.float32)
+        reachable = (d["arrive0"] < 60000) & (d["arrive1"] < 60000)
+        usable = usable & reachable & (e0 >= 0) & (e1 >= 0)
+        print(
+            f"DTG targets: both heads exact. "
+            f"p0 ext mean {e0[usable].mean():.3f} max {e0[usable].max():.0f}; "
+            f"p1 ext mean {e1[usable].mean():.3f} max {e1[usable].max():.0f}"
+        )
     print(f"loaded {len(ext):,} rows, {usable.sum():,} usable ({100*usable.mean():.1f}%)")
     print(f"extension: mean {ext[usable].mean():.3f}  max {ext[usable].max():.0f}  "
           f"zero {100*(ext[usable]==0).mean():.1f}%")
 
     X, ext = X[usable], ext[usable]
+    if dtg:
+        e0, e1 = e0[usable], e1[usable]
     ext_lose_min = ext_lose_min[usable]
     winner, dtm = winner[usable], dtm[usable]
     turn = d["turn"][usable]
@@ -321,6 +377,9 @@ def main():
 
     bt = torch.from_numpy(bucket)
     lm = torch.from_numpy(ext_lose_min)
+    if dtg:
+        t0h = torch.from_numpy(e0)
+        t1h = torch.from_numpy(e1)
     informative = (ext_lose_min > 0).mean()
     print(f"loser bound is informative on {100*informative:.1f}% of rows "
           f"(elsewhere the loser was already slower than the game was long)")
@@ -343,14 +402,18 @@ def main():
             b = perm[i : i + a.batch]
             xb, eb, wb = Xt[b], et[b], wt[b]
             pred = net(xb, bt[b])
-            pw = pred.gather(1, wb.unsqueeze(1)).squeeze(1)
-            pl = pred.gather(1, (1 - wb).unsqueeze(1)).squeeze(1)
-            # Winner: exact regression. Loser: one-sided hinge against the
-            # censored bound, so it is pushed up to where it must be and left
-            # alone above that.
-            loss = nn.functional.huber_loss(pw, eb, delta=2.0) + torch.relu(
-                lm[b] - pl
-            ).mean()
+            if dtg:
+                # Symmetric: head 0 predicts player 0's extension, head 1
+                # player 1's. Both exact, no roles, no hinge.
+                loss = nn.functional.huber_loss(
+                    pred[:, 0], t0h[b], delta=2.0
+                ) + nn.functional.huber_loss(pred[:, 1], t1h[b], delta=2.0)
+            else:
+                pw = pred.gather(1, wb.unsqueeze(1)).squeeze(1)
+                pl = pred.gather(1, (1 - wb).unsqueeze(1)).squeeze(1)
+                loss = nn.functional.huber_loss(pw, eb, delta=2.0) + torch.relu(
+                    lm[b] - pl
+                ).mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -359,6 +422,24 @@ def main():
         net.eval()
         with torch.no_grad():
             pv = net(Xt[va], bt[va])
+            if dtg:
+                m0 = torch.abs(pv[:, 0] - t0h[va]).mean().item()
+                m1 = torch.abs(pv[:, 1] - t1h[va]).mean().item()
+                mae = (m0 + m1) / 2
+                within1 = (
+                    ((torch.abs(pv[:, 0] - t0h[va]) < 0.5).float().mean().item())
+                    + ((torch.abs(pv[:, 1] - t1h[va]) < 0.5).float().mean().item())
+                ) / 2
+                # The eval is the DIFFERENCE, so its error is what matters, not
+                # either head alone -- correlated errors partly cancel there.
+                pdiff = (pv[:, 1] - pv[:, 0]) - (t1h[va] - t0h[va])
+                dmae = torch.abs(pdiff).mean().item()
+                viol = 0.0
+                print(f"epoch {ep+1}/{a.epochs}  train {tot/seen:.4f}  "
+                      f"val MAE {mae:.4f} (p0 {m0:.3f} / p1 {m1:.3f})  "
+                      f"DELTA MAE {dmae:.4f}  exact(+-0.5) {100*within1:.1f}%  "
+                      f"({time.time()-t0:.0f}s)")
+                continue
             pwv = pv.gather(1, wt[va].unsqueeze(1)).squeeze(1)
             plv = pv.gather(1, (1 - wt[va]).unsqueeze(1)).squeeze(1)
             mae = torch.abs(pwv - et[va]).mean().item()
