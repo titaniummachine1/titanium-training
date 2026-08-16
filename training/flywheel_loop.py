@@ -239,8 +239,26 @@ def stage_generate(games: int, threads: int, move_time: float, champion: Path,
     if "temperature never fired" in tail:
         raise StageFailed("temperature never fired: games are deterministic "
                           "and this batch is worthless as data.\n" + tail)
+    # Pull generation's own summary into the record. It was captured and
+    # discarded, so the numbers that say WHETHER exploration is working -- moves
+    # sampled per game, games that left the known tree, new prefixes -- were
+    # invisible, and "is the tree widening?" could not be answered from the log.
+    stats: dict = {}
+    for ln in tail.splitlines():
+        if "opening exploration:" in ln:
+            import re
+            m = re.search(r"([\d,]+) sampled moves over ([\d,]+) games", ln)
+            if m:
+                stats["sampled_moves"] = int(m.group(1).replace(",", ""))
+            m = re.search(r"([\d,]+) games left the known DAG", ln)
+            if m:
+                stats["left_dag"] = int(m.group(1).replace(",", ""))
+            m = re.search(r"([\d,]+) new prefixes", ln)
+            if m:
+                stats["new_prefixes"] = int(m.group(1).replace(",", ""))
     return {"games_added": added_games, "labels_added": added_labels,
-            "dag_width_before": w0, "dag_width_after": w1}
+            "dag_width_before": w0, "dag_width_after": w1,
+            "dag_ply7_after": dag_width(ply=7, min_visits=1), **stats}
 
 
 def stage_cache(cache_dir: Path, cycle: int, full_every: int = 10) -> dict:
@@ -255,7 +273,13 @@ def stage_cache(cache_dir: Path, cycle: int, full_every: int = 10) -> dict:
     had; new games shift a repeated position's empirical outcome slightly. A
     full rebuild every `full_every` cycles refreshes them.
     """
-    full = (cycle % full_every == 1) or not (cache_dir / "meta.json").is_file()
+    # Full ONLY when there is no usable cache, or every `full_every` cycles to
+    # refresh targets. `cycle % full_every == 1` made cycle 1 of every run a
+    # full rebuild even with a perfectly good cache sitting there -- re-reading
+    # the entire corpus to add one cycle of games, which is the exact work the
+    # incremental path exists to avoid.
+    have_cache = (cache_dir / "meta.json").is_file() and                  (cache_dir / "positions.bin").is_file() and                  (cache_dir / "row_position_keys.npy").is_file()
+    full = (not have_cache) or (cycle > 1 and cycle % full_every == 0)
     cmd = [*PY, str(_TRAINING / "build_cache_from_labels_db.py"),
            "--labels-db", str(LABELS_DB), "--cache-dir", str(cache_dir)]
     cmd += ["--force"] if full else ["--incremental"]
@@ -268,7 +292,8 @@ def stage_cache(cache_dir: Path, cycle: int, full_every: int = 10) -> dict:
     m = json.loads(meta.read_text(encoding="utf-8"))
     if int(m.get("n_total", 0)) <= 0:
         raise StageFailed(f"cache has n_total={m.get('n_total')}\n{tail}")
-    return {"cache_positions": int(m["n_total"]), "cache_train": int(m.get("n_train", 0))}
+    return {"cache_positions": int(m["n_total"]), "cache_train": int(m.get("n_train", 0)),
+            "cache_mode": "full" if full else "incremental"}
 
 
 def stage_train(cache_dir: Path, out_dir: Path, seed_weights: Path,
@@ -430,8 +455,12 @@ def main() -> int:
             log(f"  generate {args.games_per_cycle} games @ {args.gen_move_time*1000:.0f}ms ...")
             rec |= stage_generate(args.games_per_cycle, args.gen_threads,
                                   args.gen_move_time, champion, previous)
-            log(f"    +{rec['games_added']:,} games, +{rec['labels_added']:,} labels, "
-                f"dag width(ply6) {rec['dag_width_before']} -> {rec['dag_width_after']}")
+            log(f"    +{rec['games_added']:,} games, +{rec['labels_added']:,} labels")
+            log(f"    exploration: {rec.get('sampled_moves','?')} sampled moves, "
+                f"{rec.get('left_dag','?')} games left the tree, "
+                f"{rec.get('new_prefixes','?')} new prefixes; "
+                f"tree ply7={rec.get('dag_ply7_after','?')} (widening is here, "
+                f"NOT plies 1-6 which the book only replays)")
 
             log("  build cache ...")
             rec |= stage_cache(RUN_DIR / "cache", cycle)
@@ -440,6 +469,21 @@ def main() -> int:
             log("  train ...")
             rec |= stage_train(RUN_DIR / "cache", RUN_DIR / f"train_c{cycle}",
                                champion, args.epochs, args.lr, args.batch)
+
+            # Drift probe BEFORE the gate: agreement with real outcomes on a
+            # frozen set of positions from sources Titanium never generated.
+            # Validation loss cannot see this -- val comes from the same corpus,
+            # which gains ~2,800 self-play games a cycle while the external data
+            # stays fixed. A net quietly overfitting its own play keeps a healthy
+            # val loss the whole way down.
+            try:
+                from holdout_check import agreement as _holdout
+                rec |= _holdout(Path(rec["candidate"]))
+                log(f"    independent holdout: {rec.get('holdout_agreement')} "
+                    f"on {rec.get('holdout_n')} positions "
+                    f"(falling while the corpus grows = drifting toward self-play)")
+            except Exception as exc:
+                log(f"    holdout check unavailable: {exc}")
 
             rec |= wait_for_quiet_box()
             log(f"  gate {args.gate_games} games @ {args.gate_move_time*1000:.0f}ms, "
