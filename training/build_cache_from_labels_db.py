@@ -127,6 +127,23 @@ def main() -> int:
     cur_labels: list[tuple[str, float, int]] = []
     cur_n = 0
 
+    stored = [0]
+
+    def flush_backfill():
+        """Persist pending vectors. Loud on failure: a silent miss here means
+        every future cycle recomputes the whole corpus again."""
+        if not backfill:
+            return
+        try:
+            con.executemany(
+                "UPDATE positions SET feature_vec=? WHERE pos_key=?", backfill)
+            con.commit()
+            stored[0] += len(backfill)
+        except Exception as exc:
+            print(f"    WARNING: storing vectors failed ({exc}); next cycle "
+                  f"will recompute them", flush=True)
+        backfill.clear()
+
     def flush_position():
         nonlocal n_total, failed, seen_positions
         if cur_key is None:
@@ -164,6 +181,11 @@ def main() -> int:
                 store = np.asarray(fv, dtype=np.float32).copy()
                 store[0] = 0.0
                 backfill.append((store.tobytes(), str(cur_key)))
+                # Flush in batches. Holding every blob until the end meant
+                # ~415k x 3808 bytes = 1.6 GB resident before a single row was
+                # written, and the first real backfill stored nothing at all.
+                if len(backfill) >= 5000:
+                    flush_backfill()
         if fv is None:
             failed += 1
             return
@@ -188,6 +210,10 @@ def main() -> int:
         cur_n += int(n_samples or 1)
     flush_position()
     fout.close()
+    # Persist the tail of the backfill BEFORE closing the connection. Closing
+    # first made the final flush raise "Cannot operate on a closed database",
+    # so every vector computed after the last 5,000-row batch was thrown away.
+    flush_backfill()
     con.close()
 
     if n_total == 0:
@@ -199,16 +225,12 @@ def main() -> int:
     # exists to remove.
     print(f"    reused {reused[0]:,} stored vectors, computed {computed[0]:,} fresh"
           f"  ({reused[0] / max(n_total, 1):.1%} reused)", flush=True)
-    if backfill:
-        try:
-            con.executemany(
-                "UPDATE positions SET feature_vec=? WHERE pos_key=?", backfill)
-            con.commit()
-            print(f"    stored {len(backfill):,} vectors for reuse next cycle",
-                  flush=True)
-        except Exception as exc:
-            print(f"    WARNING: could not store vectors ({exc}); next cycle "
-                  f"will recompute them", flush=True)
+    if computed[0]:
+        print(f"    stored {stored[0]:,} of {computed[0]:,} computed vectors "
+              f"for reuse next cycle", flush=True)
+        if stored[0] < computed[0]:
+            print("    WARNING: not every computed vector was stored -- the next "
+                  "cycle will recompute the difference", flush=True)
 
     # positions.bin was written incrementally above.
 

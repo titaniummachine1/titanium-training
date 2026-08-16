@@ -52,7 +52,18 @@ CANON = _TRAINING / "data" / "canonical"
 GAMES_DB = CANON / "games_turso.db"
 LABELS_DB = CANON / "labels_turso.db"
 DAG_DIR = CANON / "opening_dag"
-ENGINE_BIN = _REPO / "engine" / "target" / "release" / "titanium.exe"
+# The binary this loop trains AGAINST, pinned to a private copy.
+#
+# Never point this at engine/target/release/titanium.exe: checking out another
+# branch and building -- to produce a main binary for the beat-main gate, say --
+# overwrites that path, and the loop would silently switch engines mid-run.
+# Feature caches record the engine sha256, so a swap invalidates every cache
+# and, worse, mixes features from two encodings.
+ENGINE_BIN = _TRAINING / "runs" / "flywheel" / "engine_netbranch.exe"
+
+# Baseline for the "can the branch beat main yet?" check.
+MAIN_BIN = _REPO / "tools" / "binary_match" / "bin" / "titanium_main_19408.exe"
+MAIN_WEIGHTS = _REPO / "engine" / "src" / "weights" / "net_weights.bin"
 
 
 class StageFailed(RuntimeError):
@@ -83,8 +94,13 @@ def log(msg: str) -> None:
 
 
 def run(cmd: list[str], *, timeout: int, tail: int = 25) -> tuple[int, str]:
-    p = subprocess.run(cmd, cwd=str(_REPO), capture_output=True, text=True,
-                       timeout=timeout, env={**os.environ, "TRAINING_PREP_ONLY": "0"})
+    p = subprocess.run(
+        cmd, cwd=str(_REPO), capture_output=True, text=True, timeout=timeout,
+        env={**os.environ,
+             "TRAINING_PREP_ONLY": "0",
+             # Generation, featurization and gating must ALL use the branch
+             # binary. titanium_training.paths reads this.
+             "TITANIUM_ENGINE_BIN": str(ENGINE_BIN)})
     out = (p.stdout or "") + (p.stderr or "")
     return p.returncode, "\n".join(out.splitlines()[-tail:])
 
@@ -235,6 +251,41 @@ def stage_gate(candidate: Path, champion: Path, games: int, move_time: float,
             "gate_score": round(score, 4), "gate_lb95": round(wilson_lb(w + 0.5 * d, n), 4)}
 
 
+def stage_beat_main(champion: Path, games: int, move_time: float, workers: int,
+                   out_dir: Path, seed: int) -> dict:
+    """Branch engine + its champion net vs MAIN engine + main's net.
+
+    This is the question that decides a merge, and it is NOT the same as the
+    per-cycle gate. The cycle gate holds the binary fixed and varies the net, so
+    it measures the net alone. This varies both, because that is what merging
+    the branch into main actually ships.
+    """
+    if not MAIN_BIN.is_file():
+        return {"beat_main": None, "beat_main_note": f"missing {MAIN_BIN.name}"}
+    cmd = [*PY, str(_REPO / "tools" / "binary_match" / "parallel_engine_match.py"),
+           "--engine-a", "titanium-v19", "--engine-b", "titanium-v19",
+           "--engine-bin-a", str(ENGINE_BIN), "--engine-bin-b", str(MAIN_BIN),
+           "--weights-a", str(champion), "--weights-b", str(MAIN_WEIGHTS),
+           "--games", str(games), "--fixed-movetime-sec", str(move_time),
+           "--workers", str(workers), "--shard-count", "1", "--shard-offset", "0",
+           "--shard-span", "1", "--seed", str(seed), "--no-early-elimination",
+           "--out-dir", str(out_dir)]
+    rc, tail = run(cmd, timeout=12 * 3600, tail=6)
+    status = out_dir / "status.json"
+    if not status.is_file():
+        return {"beat_main": None, "beat_main_note": f"no status.json (exit {rc})"}
+    st = json.loads(status.read_text(encoding="utf-8"))
+    w = int(st.get("wins_a", st.get("a_wins", 0)) or 0)
+    l = int(st.get("losses_a", st.get("b_wins", 0)) or 0)
+    d = int(st.get("draws", 0) or 0)
+    n = w + l + d
+    if n == 0:
+        return {"beat_main": None, "beat_main_note": "zero decided games"}
+    lb = wilson_lb(w + 0.5 * d, n)
+    return {"beat_main_games": n, "beat_main_score": round((w + 0.5 * d) / n, 4),
+            "beat_main_lb95": round(lb, 4), "beat_main": bool(lb > 0.5)}
+
+
 # ---------------------------------------------------------------------------
 
 def main() -> int:
@@ -255,6 +306,8 @@ def main() -> int:
     ap.add_argument("--champion", type=Path,
                     default=_REPO / "engine" / "src" / "weights" / "net_weights.bin")
     ap.add_argument("--promote-lb", type=float, default=0.5)
+    ap.add_argument("--beat-main-games", type=int, default=1000,
+                    help="Games for the branch-vs-main check after a promotion.")
     args = ap.parse_args()
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
@@ -331,6 +384,20 @@ def main() -> int:
                 rec["promoted"] = True
                 log(f"    PROMOTED (lb95 {rec['gate_lb95']} > {args.promote_lb}). "
                     f"total promotions: {promotions}")
+                # A new champion is worth asking the merge question about.
+                log(f"  beat-main check: branch+champion vs main ...")
+                rec |= stage_beat_main(champion, args.beat_main_games,
+                                       args.gate_move_time, args.gate_workers,
+                                       RUN_DIR / f"beatmain_c{cycle}", 7000 + cycle)
+                if rec.get("beat_main"):
+                    log(f"    *** BRANCH BEATS MAIN *** score={rec['beat_main_score']} "
+                        f"lb95={rec['beat_main_lb95']} over {rec['beat_main_games']} games")
+                    log("    -> ready to merge net/pre-retrain-inputs into main")
+                    (RUN_DIR / "BEATS_MAIN.txt").write_text(
+                        json.dumps(rec, indent=2), encoding="utf-8")
+                else:
+                    log(f"    not yet: {rec.get('beat_main_score')} "
+                        f"lb95={rec.get('beat_main_lb95')} {rec.get('beat_main_note','')}")
             else:
                 rec["promoted"] = False
                 log("    not promoted; champion unchanged")
