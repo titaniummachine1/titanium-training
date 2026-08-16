@@ -48,6 +48,27 @@ The engine binary the loop uses is a PINNED copy at
 `training/runs/flywheel/engine_netbranch.exe` — never `engine/target/release`,
 which another branch's build overwrites silently.
 
+## STATE AS OF 2026-08-17 01:25 — read this before acting
+
+The flywheel is running but **three cycles have all gated BELOW even**
+(0.4815 / 0.4695 / 0.4750). Training makes the net worse than its own seed
+while validation loss improves every epoch.
+
+Diagnosed and measured: **89.5% of training targets are hard 0.0 or 1.0**,
+because every position of a won game is labelled a certain win. That drags the
+evaluator toward its output ceiling and flattens the ranking the search needs.
+
+- `--scale` 400 is NOT the bug. Only 8.2% of outputs saturate; raising it is
+  strictly worse. Leave it.
+- Confidence IS phase-dependent, measured: the side ahead on distance wins
+  80.4% of the time with 18-21 walls in hand, rising to 96.0% with 0-2 left.
+  So cap or discount the target by game phase.
+- LR is flat: `--schedule` defaults to "flat" and the loop never passes it.
+
+NEXT ACTION: fix the targets (phase-based discount/cap), then cosine schedule +
+1 epoch at lr 2e-5. Not more cycles at current settings — they only produce more
+losses. Full detail in memory: `why-training-loses-89-percent-extreme-targets`.
+
 ## Things already measured — do not redo
 
 - Quiescence extension cap sweep (4/8/16, swing filter off): all flat,
