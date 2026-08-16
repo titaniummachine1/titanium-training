@@ -865,6 +865,7 @@ def run_batch_streaming(
     explored_total = 0
     novel_exits = 0
     new_prefixes = 0
+    last_saved = [0]
 
     ctx = mp.get_context("spawn")
     with ctx.Pool(processes=threads) as pool:
@@ -918,6 +919,17 @@ def run_batch_streaming(
                             # so the DAG never grew and the tree could not widen.
                             new_prefixes += int(index_writer.register_game(
                                 r["moves"], r["outcome_p0"], source=src))
+                            # Persist periodically, not just at the end. Games,
+                            # labels and feature vectors are already committed
+                            # per game; the DAG was the one thing a Ctrl-C threw
+                            # away, losing every opening line the batch found.
+                            if new_prefixes - last_saved[0] >= 500:
+                                try:
+                                    index_writer.save()
+                                    last_saved[0] = new_prefixes
+                                except Exception as exc:
+                                    print(f"  WARNING: periodic DAG save failed: {exc}",
+                                          flush=True)
                         except Exception as exc:
                             print(f"  WARNING: prefix index register failed: {exc}", flush=True)
                     print(

@@ -35,6 +35,13 @@ def main() -> int:
     ap.add_argument("--val-fraction", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=20260625)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--incremental", action="store_true",
+                    help="Append only positions not already in the cache. The "
+                         "feature vectors are already stored on the position "
+                         "rows, so a full rebuild re-reads and re-writes the "
+                         "ENTIRE corpus every cycle to add one cycle's games. "
+                         "Targets of already-cached positions are left as they "
+                         "were; run without this periodically to refresh them.")
     ap.add_argument("--exclude-sources",
                     default="oracle_mixed_outcome,oracle_selfplay_outcome,"
                             "oracle_selfplay_engine,oracle_mixed_engine,"
@@ -61,8 +68,13 @@ def main() -> int:
         raise FileNotFoundError(args.labels_db)
     cache_dir = args.cache_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
-    if any(cache_dir.iterdir()) and not args.force:
-        raise RuntimeError(f"{cache_dir} is not empty; pass --force to overwrite")
+    # --incremental EXPECTS a populated cache dir -- appending to it is the
+    # whole point. Without this exemption the guard rejected every incremental
+    # run, and a test that only compared the resulting files "passed" because
+    # the failed run left the previous build untouched.
+    if any(cache_dir.iterdir()) and not args.force and not args.incremental:
+        raise RuntimeError(f"{cache_dir} is not empty; pass --force to overwrite "
+                           f"or --incremental to append")
     if args.force:
         for name in (
             "positions.bin",
@@ -74,6 +86,32 @@ def main() -> int:
             "meta.json",
         ):
             (cache_dir / name).unlink(missing_ok=True)
+
+    # Incremental: keep what is already cached and append only new positions.
+    prior_keys: set[str] = set()
+    prior_rows = 0
+    append_mode = False
+    if args.incremental and not args.force:
+        rpk = cache_dir / "row_position_keys.npy"
+        pos_bin = cache_dir / "positions.bin"
+        if rpk.is_file() and pos_bin.is_file():
+            try:
+                existing = np.load(rpk, allow_pickle=True)
+                prior_keys = {str(k) for k in existing}
+                prior_rows = len(existing)
+                # positions.bin must agree with the key list, or the row indices
+                # the trainer uses would point at the wrong vectors.
+                if pos_bin.stat().st_size == prior_rows * FV_LEN * 4:
+                    append_mode = True
+                    print(f"  incremental: {prior_rows:,} positions already cached",
+                          flush=True)
+                else:
+                    print("  incremental REFUSED: positions.bin does not match "
+                          "row_position_keys.npy; doing a full rebuild", flush=True)
+                    prior_keys, prior_rows = set(), 0
+            except Exception as exc:
+                print(f"  incremental unavailable ({exc}); full rebuild", flush=True)
+                prior_keys, prior_rows = set(), 0
 
     con = sqlite3.connect(str(args.labels_db))
     # Sources excluded by default, each for a measured reason:
@@ -111,10 +149,17 @@ def main() -> int:
     # Stream. The ORDER BY guarantees all labels for a pos_key are adjacent, so a
     # single pass can close out each position and immediately forget its blob.
     pos_path = cache_dir / "positions.bin"
-    fout = open(pos_path, "wb")
+    fout = open(pos_path, "ab" if append_mode else "wb")
     keys: list[str] = []
     obs: list[int] = []
-    n_total = 0
+    if append_mode:
+        keys = [str(k) for k in np.load(cache_dir / "row_position_keys.npy",
+                                        allow_pickle=True)]
+        try:
+            obs = [int(v) for v in np.load(cache_dir / "observation_counts.npy")]
+        except Exception:
+            obs = [1] * len(keys)
+    n_total = prior_rows
     failed = 0
     seen_positions = 0
 
@@ -149,6 +194,8 @@ def main() -> int:
         if cur_key is None:
             return
         seen_positions += 1
+        if append_mode and str(cur_key) in prior_keys:
+            return          # already in positions.bin at a fixed row index
         raw = cur_data
         try:
             rec = json.loads(bytes(raw).decode("utf-8") if isinstance(raw, bytes) else raw)

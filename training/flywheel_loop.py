@@ -160,6 +160,48 @@ def dag_width(ply: int = 6, min_visits: int = 10) -> int:
 # stages
 # ---------------------------------------------------------------------------
 
+def foreign_engine_procs() -> int:
+    """Engine processes this loop did not start.
+
+    A gate is a TIMED measurement: at 10 ms/move, anything else eating cores
+    makes both sides slower, and unevenly. That does not merely add noise, it can
+    invert a result -- and a falsified gate promotes a worse net, which is the
+    one failure this whole pipeline exists to prevent.
+    """
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq titanium*", "/NH"],
+            capture_output=True, text=True, timeout=30).stdout
+        return sum(1 for ln in out.splitlines() if "titanium" in ln.lower())
+    except Exception:
+        return 0
+
+
+def wait_for_quiet_box(max_wait_sec: int = 300) -> dict:
+    """Let the box go quiet before a timed measurement.
+
+    Waits rather than halting: a stray process should cost a few minutes, not
+    kill a two-day run. If it will not settle, the gate still runs but the
+    metrics record says the box was busy, so a surprising result can be
+    questioned instead of believed.
+    """
+    waited = 0
+    n = foreign_engine_procs()
+    while n > 0 and waited < max_wait_sec:
+        if waited == 0:
+            log(f"    waiting for {n} foreign engine process(es) to finish "
+                f"before timing anything")
+        time.sleep(10)
+        waited += 10
+        n = foreign_engine_procs()
+    if n > 0:
+        log(f"    WARNING: {n} foreign engine process(es) STILL running; this "
+            f"gate is timed on a contended box and may be unreliable")
+    elif waited:
+        log(f"    box quiet after {waited}s")
+    return {"gate_wait_sec": waited, "gate_box_contended": bool(n > 0)}
+
+
 def stage_generate(games: int, threads: int, move_time: float, champion: Path,
                    previous: Path) -> dict:
     g0, l0 = corpus_counts()
@@ -186,11 +228,22 @@ def stage_generate(games: int, threads: int, move_time: float, champion: Path,
             "dag_width_before": w0, "dag_width_after": w1}
 
 
-def stage_cache(cache_dir: Path) -> dict:
-    if cache_dir.exists():
-        shutil.rmtree(cache_dir)
+def stage_cache(cache_dir: Path, cycle: int, full_every: int = 10) -> dict:
+    """Append this cycle's new positions; rebuild in full only occasionally.
+
+    Feature vectors already live on the position rows, so a full rebuild spends
+    its time re-reading and re-writing the ENTIRE corpus in order to add one
+    cycle's games -- ~10 minutes to add ~3 minutes of new data, growing every
+    cycle. Incremental touches only what is new.
+
+    The cost of appending is that an already-cached position keeps the target it
+    had; new games shift a repeated position's empirical outcome slightly. A
+    full rebuild every `full_every` cycles refreshes them.
+    """
+    full = (cycle % full_every == 1) or not (cache_dir / "meta.json").is_file()
     cmd = [*PY, str(_TRAINING / "build_cache_from_labels_db.py"),
-           "--labels-db", str(LABELS_DB), "--cache-dir", str(cache_dir), "--force"]
+           "--labels-db", str(LABELS_DB), "--cache-dir", str(cache_dir)]
+    cmd += ["--force"] if full else ["--incremental"]
     rc, tail = run(cmd, timeout=6 * 3600)
     meta = cache_dir / "meta.json"
     if rc != 0 or not meta.is_file():
@@ -304,7 +357,11 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--champion", type=Path,
-                    default=_REPO / "engine" / "src" / "weights" / "net_weights.bin")
+                    default=_TRAINING / "runs" / "wide" / "net_h64.bin",
+                    help="Champion seed. The h=64 widened net, NOT the shipped "
+                         "h=32 blob: int16 exists to make this width affordable, "
+                         "and seeding from h=32 trains the old architecture and "
+                         "leaves the 121 walls-in-hand rows at h=32.")
     ap.add_argument("--promote-lb", type=float, default=0.5)
     ap.add_argument("--beat-main-games", type=int, default=1000,
                     help="Games for the branch-vs-main check after a promotion.")
@@ -362,13 +419,14 @@ def main() -> int:
                 f"dag width(ply6) {rec['dag_width_before']} -> {rec['dag_width_after']}")
 
             log("  build cache ...")
-            rec |= stage_cache(RUN_DIR / "cache")
+            rec |= stage_cache(RUN_DIR / "cache", cycle)
             log(f"    {rec['cache_positions']:,} positions")
 
             log("  train ...")
             rec |= stage_train(RUN_DIR / "cache", RUN_DIR / f"train_c{cycle}",
                                champion, args.epochs, args.lr, args.batch)
 
+            rec |= wait_for_quiet_box()
             log(f"  gate {args.gate_games} games @ {args.gate_move_time*1000:.0f}ms, "
                 f"{args.gate_workers} workers, no pondering ...")
             rec |= stage_gate(Path(rec["candidate"]), champion, args.gate_games,
@@ -385,6 +443,7 @@ def main() -> int:
                 log(f"    PROMOTED (lb95 {rec['gate_lb95']} > {args.promote_lb}). "
                     f"total promotions: {promotions}")
                 # A new champion is worth asking the merge question about.
+                wait_for_quiet_box()
                 log(f"  beat-main check: branch+champion vs main ...")
                 rec |= stage_beat_main(champion, args.beat_main_games,
                                        args.gate_move_time, args.gate_workers,
