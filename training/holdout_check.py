@@ -29,7 +29,15 @@ if str(_TRAINING) not in sys.path:
 
 from db_import import GAMES_DB_PATH  # noqa: E402
 
-SAMPLE_PATH = _TRAINING / "data" / "canonical" / "holdout_independent.json"
+# The frozen sample lives in the database, not a file. No JSON anywhere in
+# this pipeline: it costs parse time and several times the bytes for data that
+# is already relational.
+HOLDOUT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS holdout_positions (
+    pos_key    TEXT PRIMARY KEY,
+    outcome_p0 INTEGER NOT NULL
+);
+"""
 
 # Sources Titanium never generated. Its own self-play cannot flatter these.
 INDEPENDENT = ("claustrophobia_dev", "zeroink", "wallz", "pool_vs_ka")
@@ -76,14 +84,20 @@ def build_sample(n: int = 1200, seed: int = 20260816) -> list[dict]:
 
 
 def load_sample(n: int = 1200) -> list[dict]:
-    if SAMPLE_PATH.is_file():
-        try:
-            return json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+    """Read the frozen sample from the DB, building it once if absent."""
+    conn = sqlite3.connect(str(GAMES_DB_PATH))
+    conn.executescript(HOLDOUT_SCHEMA)
+    rows = conn.execute(
+        "SELECT pos_key, outcome_p0 FROM holdout_positions").fetchall()
+    if rows:
+        conn.close()
+        return [{"pos_key": k, "outcome_p0": int(o)} for k, o in rows]
     sample = build_sample(n)
-    SAMPLE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SAMPLE_PATH.write_text(json.dumps(sample), encoding="utf-8")
+    conn.executemany(
+        "INSERT OR IGNORE INTO holdout_positions(pos_key, outcome_p0) VALUES (?,?)",
+        [(r["pos_key"], r["outcome_p0"]) for r in sample])
+    conn.commit()
+    conn.close()
     return sample
 
 
@@ -131,10 +145,14 @@ def main() -> int:
     ap.add_argument("--net", type=Path, required=True)
     ap.add_argument("--rebuild-sample", action="store_true")
     args = ap.parse_args()
-    if args.rebuild_sample and SAMPLE_PATH.is_file():
-        SAMPLE_PATH.unlink()
+    if args.rebuild_sample:
+        c = sqlite3.connect(str(GAMES_DB_PATH))
+        c.executescript(HOLDOUT_SCHEMA)
+        c.execute("DELETE FROM holdout_positions")
+        c.commit()
+        c.close()
     r = agreement(args.net)
-    print(json.dumps(r))
+    print("  ".join(f"{k}={v}" for k, v in r.items()))
     return 0
 
 

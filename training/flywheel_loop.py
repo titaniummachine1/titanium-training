@@ -24,7 +24,7 @@ deepening. Each of those reported success. A loop that runs for two days and
 reports progress it did not make is worse than one that halts in ten minutes.
 
   py -3.12 training/flywheel_loop.py --cycles 50
-  tail -f training/runs/flywheel/metrics.jsonl
+  sqlite3 training/runs/flywheel/flywheel_metrics.db 'select * from cycle_metrics'
 """
 from __future__ import annotations
 
@@ -47,7 +47,69 @@ if str(_TRAINING) not in sys.path:
 
 PY = ["py", "-3.12"]
 RUN_DIR = _TRAINING / "runs" / "flywheel"
-METRICS = RUN_DIR / "metrics.jsonl"
+# Cycle metrics live in the DB, not a .jsonl. No JSON in this pipeline.
+METRICS_DB = RUN_DIR / "flywheel_metrics.db"
+METRICS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cycle_metrics (
+    cycle              INTEGER PRIMARY KEY,
+    started            TEXT,
+    games_added        INTEGER,
+    labels_added       INTEGER,
+    sampled_moves      INTEGER,
+    left_dag           INTEGER,
+    new_prefixes       INTEGER,
+    dag_ply7_after     INTEGER,
+    cache_positions    INTEGER,
+    cache_mode         TEXT,
+    holdout_n          INTEGER,
+    holdout_agreement  REAL,
+    gate_games         INTEGER,
+    gate_w             INTEGER,
+    gate_l             INTEGER,
+    gate_d             INTEGER,
+    gate_score         REAL,
+    gate_lb95          REAL,
+    gate_box_contended INTEGER,
+    promoted           INTEGER,
+    beat_main          INTEGER,
+    beat_main_score    REAL,
+    beat_main_lb95     REAL,
+    elapsed_sec        REAL,
+    halted             TEXT
+);
+"""
+
+
+def record_cycle(rec: dict) -> None:
+    """Append one cycle to the metrics DB. Unknown keys are ignored, so adding
+    a measurement does not require a migration before it can be logged."""
+    import sqlite3
+
+    cols = [
+        "cycle", "started", "games_added", "labels_added", "sampled_moves",
+        "left_dag", "new_prefixes", "dag_ply7_after", "cache_positions",
+        "cache_mode", "holdout_n", "holdout_agreement", "gate_games", "gate_w",
+        "gate_l", "gate_d", "gate_score", "gate_lb95", "gate_box_contended",
+        "promoted", "beat_main", "beat_main_score", "beat_main_lb95",
+        "elapsed_sec", "halted",
+    ]
+    try:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(METRICS_DB))
+        con.executescript(METRICS_SCHEMA)
+        vals = []
+        for c in cols:
+            v = rec.get(c)
+            if isinstance(v, bool):
+                v = int(v)
+            vals.append(v)
+        con.execute(
+            f"INSERT OR REPLACE INTO cycle_metrics({','.join(cols)}) "
+            f"VALUES ({','.join('?' * len(cols))})", vals)
+        con.commit()
+        con.close()
+    except Exception as exc:
+        log(f"  WARNING: could not record cycle metrics: {exc}")
 CANON = _TRAINING / "data" / "canonical"
 GAMES_DB = CANON / "games_turso.db"
 LABELS_DB = CANON / "labels_turso.db"
@@ -512,7 +574,8 @@ def main() -> int:
                         f"lb95={rec['beat_main_lb95']} over {rec['beat_main_games']} games")
                     log("    -> ready to merge net/pre-retrain-inputs into main")
                     (RUN_DIR / "BEATS_MAIN.txt").write_text(
-                        json.dumps(rec, indent=2), encoding="utf-8")
+                        "\n".join(f"{k}={v}" for k, v in sorted(rec.items())),
+                        encoding="utf-8")
                 else:
                     log(f"    not yet: {rec.get('beat_main_score')} "
                         f"lb95={rec.get('beat_main_lb95')} {rec.get('beat_main_note','')}")
@@ -523,23 +586,20 @@ def main() -> int:
         except StageFailed as exc:
             rec["halted"] = str(exc)
             rec["elapsed_sec"] = round(time.time() - t0, 1)
-            with METRICS.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
+            record_cycle(rec)
             log("STOPPED -- a stage could not prove it did its job:")
             log(str(exc))
-            log(f"metrics: {METRICS}")
+            log(f"metrics: {METRICS_DB}")
             return 1
         except subprocess.TimeoutExpired as exc:
             rec["halted"] = f"timeout: {exc}"
-            with METRICS.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
+            record_cycle(rec)
             log(f"STOPPED -- stage timed out: {exc}")
             return 1
 
         rec["elapsed_sec"] = round(time.time() - t0, 1)
         rec["promotions_total"] = promotions
-        with METRICS.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+        record_cycle(rec)
         log(f"  cycle done in {rec['elapsed_sec']/60:.1f} min")
 
     log(f"finished {args.cycles} cycles, {promotions} promotions")
