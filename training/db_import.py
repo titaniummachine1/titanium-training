@@ -242,6 +242,16 @@ def open_db(path: Path, schema: str) -> sqlite3.Connection:
     return con
 
 
+def _has_table(con, name: str) -> bool:
+    try:
+        row = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
 def migrate_columns(con) -> list[str]:
     """Add columns the schema declares but an existing table is missing.
 
@@ -260,9 +270,11 @@ def migrate_columns(con) -> list[str]:
         return added
     if not cols:
         return added
-    if "feature_vec" not in cols:
+    if "feature_vec" not in cols and _has_table(con, "labels"):
         # float32 feature vector for this position, computed once at import.
         # See LABELS_SCHEMA for why it is stored and why fv[0] is left zero.
+        # ONLY on the labels DB: training reads from there, and keeping a second
+        # copy in games.db would duplicate ~10GB that nothing reads.
         con.execute("ALTER TABLE positions ADD COLUMN feature_vec BLOB")
         added.append("positions.feature_vec")
     if added:
@@ -717,7 +729,11 @@ def write_batch(
                 (line_hash, game_id, len(moves), ts),
             )
             games_db.executemany("INSERT OR IGNORE INTO game_moves VALUES (?,?,?,?)", move_rows)
-            games_db.executemany("INSERT OR IGNORE INTO positions VALUES (?,?,?)", pos_rows)
+            games_db.executemany(
+                "INSERT OR IGNORE INTO positions(pos_key,position_data,side_to_move) "
+                "VALUES (?,?,?)",
+                pos_rows,
+            )
 
             # Soft anchors for this game (prefer *_nn, else *_engine) keyed by pos.
             soft_by_pos: dict[str, float] = {}

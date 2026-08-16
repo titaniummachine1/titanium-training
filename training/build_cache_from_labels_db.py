@@ -123,6 +123,7 @@ def main() -> int:
     cur_feat = None
     reused = [0]
     computed = [0]
+    backfill: list[tuple] = []
     cur_labels: list[tuple[str, float, int]] = []
     cur_n = 0
 
@@ -156,6 +157,13 @@ def main() -> int:
             fv = record_to_fv(rec, target)
             if fv is not None:
                 computed[0] += 1
+                # Write it back so it is computed exactly once, ever. This makes
+                # the FIRST build after the column was added the backfill, with
+                # no separate backfill script to run and forget. fv[0] is the
+                # target, which is per-cycle, so it is zeroed before storing.
+                store = np.asarray(fv, dtype=np.float32).copy()
+                store[0] = 0.0
+                backfill.append((store.tobytes(), str(cur_key)))
         if fv is None:
             failed += 1
             return
@@ -191,6 +199,16 @@ def main() -> int:
     # exists to remove.
     print(f"    reused {reused[0]:,} stored vectors, computed {computed[0]:,} fresh"
           f"  ({reused[0] / max(n_total, 1):.1%} reused)", flush=True)
+    if backfill:
+        try:
+            con.executemany(
+                "UPDATE positions SET feature_vec=? WHERE pos_key=?", backfill)
+            con.commit()
+            print(f"    stored {len(backfill):,} vectors for reuse next cycle",
+                  flush=True)
+        except Exception as exc:
+            print(f"    WARNING: could not store vectors ({exc}); next cycle "
+                  f"will recompute them", flush=True)
 
     # positions.bin was written incrementally above.
 
