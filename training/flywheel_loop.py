@@ -168,13 +168,28 @@ def foreign_engine_procs() -> int:
     invert a result -- and a falsified gate promotes a worse net, which is the
     one failure this whole pipeline exists to prevent.
     """
+    # Match the ACTUAL binary name, not a guess. The pinned engine is
+    # `engine_netbranch.exe`, so a hardcoded "titanium*" filter matched nothing
+    # and the guard silently never waited -- the exact failure it exists to
+    # prevent, in the guard itself.
+    names = {ENGINE_BIN.name.lower(), MAIN_BIN.name.lower(), "titanium.exe"}
     try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq titanium*", "/NH"],
-            capture_output=True, text=True, timeout=30).stdout
-        return sum(1 for ln in out.splitlines() if "titanium" in ln.lower())
+        out = subprocess.run(["tasklist", "/NH"], capture_output=True,
+                             text=True, timeout=120).stdout
+        count = 0
+        for ln in out.splitlines():
+            first = ln.strip().split()
+            if first and first[0].lower() in names:
+                count += 1
+        return count
     except Exception:
-        return 0
+        # FAIL CLOSED. `tasklist` itself times out when the box is saturated --
+        # measured, at exactly the 100% load this guard exists to detect. An
+        # `except: return 0` reads that as "all clear" and starts a timed gate on
+        # a contended machine, which is the failure it was written to prevent.
+        # Report busy instead; the caller waits, then proceeds with the
+        # contention recorded in the metrics.
+        return 1
 
 
 def wait_for_quiet_box(max_wait_sec: int = 300) -> dict:
