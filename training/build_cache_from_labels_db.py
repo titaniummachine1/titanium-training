@@ -35,6 +35,26 @@ def main() -> int:
     ap.add_argument("--val-fraction", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=20260625)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--exclude-sources",
+                    default="oracle_mixed_outcome,oracle_selfplay_outcome,"
+                            "oracle_selfplay_engine,oracle_mixed_engine,"
+                            "claustro_nn,ka_nn,"
+                            "overnight_selfplay_engine,overnight_mixed_engine,"
+                            "pool_selfplay_engine,pool_prior_epoch_engine,"
+                            "pool_generation_engine,pool_v17_vs_v16_engine,"
+                            "zeroink_engine,zeroink_nn,wallz_engine,"
+                            "claustro_selfplay_engine",
+                    help="Comma-separated label sources to leave out. The default "
+                         "excludes every source that is NOT a game outcome: all "
+                         "`*_engine` sources (the engine's own eval), claustro_nn and "
+                         "ka_nn (raw AZ value heads), and the oracle family "
+                         "(oracle_selfplay is 99.7%% P0 over 14,069 games). "
+                         "Measured 2026-08-16: 54.4%% of labels were model opinion "
+                         "rather than outcomes, which is self-distillation -- the net "
+                         "is taught to reproduce the evaluator it already is, so it "
+                         "cannot exceed it. This is the DEFAULT rather than a flag "
+                         "because the corpus that produced a strength collapse is the "
+                         "one you get by forgetting to pass it.")
     args = ap.parse_args()
 
     if not args.labels_db.is_file():
@@ -56,64 +76,99 @@ def main() -> int:
             (cache_dir / name).unlink(missing_ok=True)
 
     con = sqlite3.connect(str(args.labels_db))
-    label_rows = con.execute(
-        """
+    # Sources excluded by default, each for a measured reason:
+    #   oracle_mixed_outcome / oracle_selfplay_* -- the oracle_selfplay games are
+    #     99.7% P0 wins across 14,069 games. Quoridor's first-player edge is a few
+    #     percent, so that is a generation defect, and training on it teaches a
+    #     first-player prior that does not exist.
+    #   oracle_mixed_outcome -- 28.4% P0 wins over 35,342 games, ~900k labels.
+    #     These are current-net vs previous-net games, so the outcome reflects
+    #     which ENGINE sat on which side, not the value of the position. That is
+    #     a confounded label, and it is the single largest skew in the store.
+    #   claustro_nn, ka_nn -- raw AlphaZero value heads, roughly one rollout deep.
+    #     Titanium's own search is worth far more, so these labels drag the net
+    #     toward a weaker signal (model drift). It also adds exactly 1 position
+    #     not already covered by another source.
+    excluded = [x.strip() for x in (args.exclude_sources or "").split(",") if x.strip()]
+    where = ""
+    params: list = []
+    if excluded:
+        where = "WHERE l.source NOT IN (%s)" % ",".join("?" * len(excluded))
+        params = excluded
+    cur = con.execute(
+        f"""
         SELECT l.pos_key, l.source, l.value_stm, l.n_samples, p.position_data
         FROM labels l
         JOIN positions p ON p.pos_key = l.pos_key
+        {where}
         ORDER BY l.pos_key, l.source
-        """
-    ).fetchall()
-    con.close()
-    if not label_rows:
-        raise RuntimeError(f"no labels in {args.labels_db}")
+        """,
+        params,
+    )
+    if excluded:
+        print(f"  excluded label sources: {', '.join(excluded)}", flush=True)
 
-    by_pos: dict[str, dict] = {}
-    for pos_key, source, value_stm, n_samples, data in label_rows:
-        entry = by_pos.setdefault(
-            str(pos_key),
-            {"labels": [], "data": data, "n_samples": 0},
-        )
-        entry["labels"].append((str(source), float(value_stm), int(n_samples or 1)))
-        entry["n_samples"] += int(n_samples or 1)
+    # Stream. The ORDER BY guarantees all labels for a pos_key are adjacent, so a
+    # single pass can close out each position and immediately forget its blob.
+    pos_path = cache_dir / "positions.bin"
+    fout = open(pos_path, "wb")
+    keys: list[str] = []
+    obs: list[int] = []
+    n_total = 0
+    failed = 0
+    seen_positions = 0
 
-    rows: list[tuple[str, bytes, float, int]] = []
-    for pos_key, entry in by_pos.items():
-        raw = entry["data"]
+    cur_key = None
+    cur_data = None
+    cur_labels: list[tuple[str, float, int]] = []
+    cur_n = 0
+
+    def flush_position():
+        nonlocal n_total, failed, seen_positions
+        if cur_key is None:
+            return
+        seen_positions += 1
+        raw = cur_data
         try:
             rec = json.loads(bytes(raw).decode("utf-8") if isinstance(raw, bytes) else raw)
             phase = game_phase_from_record(rec)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            phase = "midgame"
-        bundle = resolve_position_label_bundle(entry["labels"], game_phase=phase)
+            return
+        bundle = resolve_position_label_bundle(cur_labels, game_phase=phase)
         if bundle is None:
-            continue
-        rows.append((pos_key, entry["data"], bundle.target, bundle.position_occurrence_count))
-
-    vectors: list[np.ndarray] = []
-    keys: list[str] = []
-    obs: list[int] = []
-    failed = 0
-    for pos_key, data, value_stm, n_samples in rows:
-        rec = json.loads(bytes(data).decode("utf-8") if isinstance(data, bytes) else data)
-        target = (float(value_stm) + 1.0) / 2.0
+            return
+        target = (float(bundle.target) + 1.0) / 2.0
         fv = record_to_fv(rec, target)
         if fv is None:
             failed += 1
-            continue
-        vectors.append(fv)
-        keys.append(str(pos_key))
-        obs.append(int(n_samples or 1))
+            return
+        fout.write(np.asarray(fv, dtype=np.float32).tobytes())
+        keys.append(str(cur_key))
+        obs.append(int(bundle.position_occurrence_count or 1))
+        n_total += 1
+        if n_total % 100_000 == 0:
+            print(f"    featurized {n_total:,} positions "
+                  f"({seen_positions:,} seen, {failed:,} failed)", flush=True)
 
-    n_total = len(vectors)
+    for pos_key, source, value_stm, n_samples, data in cur:
+        k = str(pos_key)
+        if k != cur_key:
+            flush_position()
+            cur_key = k
+            cur_data = data
+            cur_labels = []
+            cur_n = 0
+        cur_labels.append((str(source), float(value_stm), int(n_samples or 1)))
+        cur_n += int(n_samples or 1)
+    flush_position()
+    fout.close()
+    con.close()
+
     if n_total == 0:
-        raise RuntimeError(f"all {len(rows)} rows failed featurization")
+        raise RuntimeError("no positions featurized")
+    print(f"  featurized {n_total:,} positions ({failed:,} failed)", flush=True)
 
-    mmap = np.memmap(cache_dir / "positions.bin", dtype="float32", mode="w+", shape=(n_total, FV_LEN))
-    for i, fv in enumerate(vectors):
-        mmap[i] = fv
-    mmap.flush()
-    del mmap
+    # positions.bin was written incrementally above.
 
     rng = np.random.default_rng(args.seed)
     all_idx = np.arange(n_total, dtype=np.int32)
@@ -129,14 +184,12 @@ def main() -> int:
     np.save(cache_dir / "usage_counts.npy", np.zeros(n_total, dtype=np.uint8))
 
     stamp = load_expected_stamp() or {}
-    meta = make_fingerprint(
-        stamp,
-        n_total,
-        len(train_idx),
-        len(val_idx),
-        manifest_hash=f"labels-db:{args.labels_db.name}",
-        cohort_prefixes=("isolated_selfplay",),
-    )
+    # make_fingerprint takes four positional args and fills manifest_hash itself;
+    # passing manifest_hash=/cohort_prefixes= raised TypeError AFTER the whole
+    # corpus had been featurized, throwing away ~40 minutes for a signature slip.
+    meta = make_fingerprint(stamp, n_total, len(train_idx), len(val_idx))
+    meta["manifest_hash"] = f"labels-db:{args.labels_db.name}"
+    meta["cohort_prefixes"] = ["isolated_selfplay"]
     meta["schema"] = FEATURE_SCHEMA
     meta["source_labels_db"] = str(args.labels_db)
     meta["failed_rows"] = failed

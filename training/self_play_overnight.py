@@ -31,6 +31,7 @@ from titanium_training.paths import ENGINE_BIN, REPO_ROOT
 from titanium_training.store.state import PositionState, apply_move
 from db_import import GAMES_DB_PATH, LABELS_DB_PATH, GAMES_SCHEMA, LABELS_SCHEMA, open_db, write_batch
 from engine_session import EngineSession
+from label_resolution import stm_from_eval_cp
 
 
 @dataclass
@@ -50,12 +51,61 @@ class GameSessions:
             except Exception:
                 pass
 
+# Per-process entropy so repeated batches do not replay identical openings.
+_RUN_ENTROPY = random.SystemRandom().getrandbits(32)
+
 MAX_PLIES = 128
 REPETITION_DRAW_COUNT = 6
-ENGINE_NAME = os.environ.get("TITANIUM_GENERATION_ENGINE", "titanium-v17").strip() or "titanium-v17"
+
+# Plies played from the BOOK rather than by the engine. Diversity in this window
+# comes from sampling recorded continuations, not from temperature: the engine's
+# best move at ply 1 is the same every game, which is how 85% of the old corpus
+# came to share one opening.
+BOOK_PLIES = 6
+
+# One OpeningDag per WORKER PROCESS, opened lazily and reused for every game that
+# worker plays. Opening it per game would pay the load on all ~100 games a worker
+# runs; opening it in the parent and inheriting it does not survive spawn() on
+# Windows.
+_PREFIX_INDEX: Any | None = None
+_PREFIX_INDEX_TRIED = False
+
+
+def worker_prefix_index() -> Any | None:
+    """The canonical opening DAG, or None if it is missing.
+
+    Returning None disables temperature (`use_opening` requires a non-None
+    index), which is the correct failure: exploring against an index we could
+    not read would sample novelty against nothing.
+
+    This is `opening_dag.OpeningDag`, NOT `opening_prefix_index`. The latter
+    mirrors walls with the pawn translation, which sends slot `a` to file `i` --
+    16 of the 209 moves mirror off the board, so every canonical prefix for a
+    line containing an a- or h-file wall was wrong. It is also keyed by a sha of
+    a JSON move list, costing a hash and an index probe per ply.
+    """
+    global _PREFIX_INDEX, _PREFIX_INDEX_TRIED
+    if _PREFIX_INDEX_TRIED:
+        return _PREFIX_INDEX
+    _PREFIX_INDEX_TRIED = True
+    try:
+        from opening_dag import DEFAULT_DAG_DIR, OpeningDag
+
+        if not Path(DEFAULT_DAG_DIR).is_dir():
+            print(f"WARNING: opening DAG missing at {DEFAULT_DAG_DIR}; "
+                  f"games will be deterministic. Build it with: "
+                  f"py -3.12 training/opening_dag.py --rebuild", flush=True)
+            return None
+        _PREFIX_INDEX = OpeningDag(Path(DEFAULT_DAG_DIR))
+    except Exception as exc:  # pragma: no cover - diagnostic path
+        print(f"WARNING: opening DAG unavailable ({exc}); "
+              f"games will be deterministic", flush=True)
+        _PREFIX_INDEX = None
+    return _PREFIX_INDEX
+ENGINE_NAME = "default"
 DEFAULT_CURRENT = _TRAINING / "runs" / "v16" / "net_weights_best.bin"
 DEFAULT_PREVIOUS = _TRAINING / "runs" / "v16" / "net_weights_previous.bin"
-DEFAULT_FROZEN = _REPO / "engine" / "src" / "titanium" / "net_weights_frozen.bin"
+DEFAULT_FROZEN = _REPO / "engine" / "src" / "weights" / "net_weights_frozen.bin"
 
 
 @dataclass(frozen=True)
@@ -76,7 +126,10 @@ class ExplorationConfig:
 
 
 OPENING_TEMPERATURE_DECAY = 0.95
-OPENING_EXPLORATION_START_PLY = 5
+# Temperature begins the ply AFTER the book window. Plies 1..BOOK_PLIES are
+# sampled from the DAG instead; overlapping the two would apply temperature to
+# a move the book already chose.
+OPENING_EXPLORATION_START_PLY = BOOK_PLIES + 1
 
 
 def opening_temperature_for_move(
@@ -193,7 +246,7 @@ def engine_move_budget(
     env = _engine_env(weights)
     if temperature > 0.0:
         env["TITANIUM_OPENING_TEMPERATURE"] = str(temperature)
-    cmd = [str(ENGINE_BIN), "genmove", "--engine", engine or ENGINE_NAME]
+    cmd = [str(ENGINE_BIN), "genmove"]
     cmd += moves + ["--time", str(time_sec)]
     if nodes and nodes > 0:
         cmd += ["--nodes", str(nodes)]
@@ -227,7 +280,18 @@ def legal_moves(moves: list[str]) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    # The first line is a human-readable count ("131 legal moves after 6 plies"),
+    # not a move. It used to be returned as one, so `best not in legal` in
+    # choose_temperature_move compared against a list whose head was prose.
+    out: list[str] = []
+    for ln in proc.stdout.splitlines():
+        tok = ln.strip()
+        if not tok or " " in tok:
+            continue
+        if not (2 <= len(tok) <= 3 and tok[0].isalpha() and tok[1].isdigit()):
+            continue
+        out.append(tok)
+    return out
 
 
 def child_eval_scores(
@@ -388,6 +452,10 @@ def play_one_game(
     exited_novel_tree = False
     novel_exit_ply: int | None = None
     move_temperatures: list[float] = []
+    book_moves_used = 0
+    book_plies = BOOK_PLIES
+    search_scores: list[tuple[int, float]] = []
+    search_depths: list[int] = []
     prefix_counts_at_explore: list[int] = []
     use_opening = opening_cfg.enabled and prefix_index is not None
 
@@ -416,12 +484,42 @@ def play_one_game(
                 move_temperatures.append(engine_temp)
                 prefix_counts_at_explore.append(prefix_count)
 
-        if sessions is not None:
+        # BOOK WINDOW: plies 1..BOOK_PLIES come from recorded continuations,
+        # sampled toward the lines played LEAST (1/sqrt(visits)). Asking the
+        # engine here instead would return its single best move every game --
+        # that is exactly how 85% of the old corpus came to share one opening,
+        # and no amount of later temperature undoes a fixed start.
+        book_mv = None
+        if use_opening and ply_num <= book_plies:
+            try:
+                book_mv = prefix_index.book_move(moves, explore_rng)
+            except AttributeError:
+                book_mv = None      # an index without a book: fall through
+        if book_mv is not None:
+            mv = book_mv
+            book_moves_used += 1
+        elif sessions is not None:
             session = sessions.for_side(is_p0)
             if not session.sync(moves) or not session.alive():
                 mv = None
+            elif nodes and nodes > 0:
+                mv = session.go_nodes(nodes)
             else:
-                mv = session.go(time_sec)
+                # go_detailed, not go: it returns the same bestmove plus the
+                # search's root score. That score is the ONE label this pipeline
+                # never had -- a value from a real search, deeper than the net's
+                # own depth-0 eval. Stockfish trains predominantly on exactly
+                # this signal (nnue-pytorch --lambda), and it costs nothing here
+                # because the search already ran to choose the move.
+                det = session.go_detailed(time_sec)
+                mv = det.get("bestmove")
+                info = det.get("info") or {}
+                rs = info.get("rootScore")
+                if rs is not None:
+                    # rootScore is from the mover's perspective, same as the
+                    # outcome label, so no flip is needed.
+                    search_scores.append((len(moves), float(rs)))
+                    search_depths.append(int(info.get("searchDepth", 0)))
         else:
             mv = engine_move_budget(moves, time_sec, w, nodes=nodes, temperature=engine_temp, engine=eng)
         if not mv:
@@ -497,6 +595,11 @@ def play_one_game(
                 "draw_reason": None,
                 "plies": len(moves),
                 "explored_moves": explored,
+                "book_moves": book_moves_used,
+            "search_scores": search_scores,
+            "search_depths": search_depths,
+                "search_scores": search_scores,
+                "search_depths": search_depths,
                 "opening_plies": len(opening or []),
                 "novel_prefix": bool(novel_exit_ply),
                 "novel_exit_ply": novel_exit_ply,
@@ -528,6 +631,11 @@ def play_one_game(
                 "draw_reason": "repetition",
                 "plies": len(moves),
                 "explored_moves": explored,
+                "book_moves": book_moves_used,
+            "search_scores": search_scores,
+            "search_depths": search_depths,
+                "search_scores": search_scores,
+                "search_depths": search_depths,
                 "opening_plies": len(opening or []),
                 "novel_prefix": bool(novel_exit_ply),
                 "novel_exit_ply": novel_exit_ply,
@@ -588,7 +696,11 @@ def play_one_game(
 
 def _worker(args: tuple) -> dict:
     seed, game_idx, time_sec, current, previous, p_same_net = args
-    rng = random.Random(seed + game_idx)
+    # Mix in entropy that differs per RUN, not just per game index. With the
+    # default seed=0 that main() never overrides, game i drew the SAME opening in
+    # every batch, so batch 1 filled the line-hash store and every later batch was
+    # 99%+ duplicates -- acceptance fell to 0.8% and looked like collision decay.
+    rng = random.Random((seed + game_idx) * 1_000_003 ^ _RUN_ENTROPY)
     mixed = rng.random() >= p_same_net  # p_same_net=0.7 -> 30% current vs previous
     if not mixed:
         w_p0 = w_p1 = current
@@ -600,7 +712,41 @@ def _worker(args: tuple) -> dict:
         else:
             w_p0, w_p1 = previous, current
     gid = f"overnight_{int(time.time())}_{game_idx:05d}"
-    return play_one_game(gid, time_sec, w_p0, w_p1, mixed, current_is_p0)
+
+    # Diversity comes from TEMPERATURE ON KNOWN BRANCHES of the game DAG, not
+    # from a random prefix. Every game starts at startpos; while the line so far
+    # is a prefix the corpus already contains, the mover samples among candidate
+    # moves the net scores within `max_loss_cp` of best, weighted toward the
+    # ones we have played least. The first time the line leaves the DAG,
+    # `temperature_for_move` returns novel_prefix_temperature (0.0) and the rest
+    # of the game is played out straight.
+    #
+    # The random pawn+wall prefix this replaces did produce unique lines, but by
+    # constructing positions real play never reaches -- measured 45.0/55.0 P0/P1
+    # against 49.4/50.6 for the rest of the corpus, i.e. the openings themselves
+    # were unbalanced, and the net was being trained on them as if they were.
+    prefix_index = worker_prefix_index()
+    opening_cfg = OpeningExplorationConfig(enabled=True)
+
+    # One warm engine per side for the whole game. Without this the game falls
+    # back to a `titanium genmove` subprocess, which is not a subcommand -- the
+    # engine prints usage, the game yields no moves, and the result is discarded
+    # by the `if r["moves"]` guard downstream. That is why this harness reported
+    # games it never played.
+    sessions = None
+    try:
+        sessions = GameSessions(
+            p0=EngineSession(ENGINE_BIN, w_p0, pondering=False),
+            p1=EngineSession(ENGINE_BIN, w_p1, pondering=False),
+        )
+        return play_one_game(gid, time_sec, w_p0, w_p1, mixed, current_is_p0,
+                             sessions=sessions,
+                             opening_exploration=opening_cfg,
+                             prefix_index=prefix_index,
+                             rng=rng)
+    finally:
+        if sessions is not None:
+            sessions.close()
 
 
 @dataclass
@@ -712,11 +858,22 @@ def run_batch_streaming(
     stats = SelfPlayStats()
     results: list[dict] = []
 
+    # The DAG is written from the PARENT only: eight worker processes issuing
+    # `register_game` against one sqlite file serialise on the write lock and
+    # spend the run retrying. Workers read; the parent writes.
+    index_writer = worker_prefix_index()
+    explored_total = 0
+    novel_exits = 0
+    new_prefixes = 0
+
     ctx = mp.get_context("spawn")
     with ctx.Pool(processes=threads) as pool:
         for r in pool.imap_unordered(_worker, tasks):
             results.append(r)
             stats.games += 1
+            explored_total += r.get("explored_moves") or 0
+            if r.get("exited_novel_tree"):
+                novel_exits += 1
             if r.get("aborted"):
                 print(
                     f"  game {stats.games}/{n_games} aborted "
@@ -734,14 +891,42 @@ def run_batch_streaming(
                     stats.draws += 1
             if r["moves"]:
                 src = "overnight_mixed" if r["mixed"] else "overnight_selfplay"
+                # Per-ply search root score -> [-1,+1], aligned to the move list.
+                # Plies played from the BOOK have no search behind them, so they
+                # get None and no search label: recording a value the engine
+                # never computed is how this corpus acquired fabricated data.
+                sv: list[float | None] = [None] * len(r["moves"])
+                for ply_idx, cp in (r.get("search_scores") or []):
+                    if 0 <= ply_idx < len(sv):
+                        sv[ply_idx] = stm_from_eval_cp(cp)
                 written_games, _written_positions, _written_labels = write_batch(
                     games_db, labels_db,
-                    [(r["game_id"], r["moves"], r["outcome_p0"], None, src)],
+                    [(r["game_id"], r["moves"], r["outcome_p0"], sv, src)],
                     chunk_size=512,
                     workers=1,
+                    value_label_kind="search",
                 )
                 if written_games > 0:
-                    print(f"  game {stats.games}/{n_games}  plies={r['plies']}  mixed={r['mixed']}", flush=True)
+                    # Fold the accepted game back into the DAG, so the line it just
+                    # played is "known" for the next game and temperature keeps
+                    # pushing outward instead of re-exploring the same branch.
+                    if index_writer is not None:
+                        try:
+                            # OpeningDag.register_game returns the COUNT of nodes
+                            # it created; opening_prefix_index returned a list of
+                            # them. Wrapping this in len() raised on every game,
+                            # so the DAG never grew and the tree could not widen.
+                            new_prefixes += int(index_writer.register_game(
+                                r["moves"], r["outcome_p0"], source=src))
+                        except Exception as exc:
+                            print(f"  WARNING: prefix index register failed: {exc}", flush=True)
+                    print(
+                        f"  game {stats.games}/{n_games}  plies={r['plies']}  mixed={r['mixed']}"
+                        f"  book={r.get('book_moves', 0)}"
+                        f"  explored={r.get('explored_moves', 0)}"
+                        f"  novel_exit_ply={r.get('novel_exit_ply')}",
+                        flush=True,
+                    )
                 else:
                     print(
                         f"  game {stats.games}/{n_games} rejected by engine eval-batch "
@@ -751,6 +936,39 @@ def run_batch_streaming(
 
     games_db.close()
     labels_db.close()
+
+    # Persist the DAG. register_game only appends to an in-memory overlay, so
+    # without this the lines this batch discovered vanish when the process
+    # exits and the tree can never widen across runs -- the batch would explore,
+    # report that it explored, and leave nothing behind.
+    if index_writer is not None and new_prefixes:
+        try:
+            # NOT `stats` -- that name already holds the SelfPlayStats this
+            # function returns, and shadowing it made the caller crash on
+            # `stats.games` after a successful batch.
+            dag_stats = index_writer.save()
+            print(f"opening DAG saved: {dag_stats}", flush=True)
+        except Exception as exc:
+            print(f"ERROR: opening DAG save failed ({exc}); this batch's new "
+                  f"lines are LOST and the tree did not widen", flush=True)
+
+    # Fail LOUD, not open. A run that explored nothing produced one line N times;
+    # every component in this pipeline that broke did so by reporting success
+    # while doing nothing, and this is the check that would have caught it.
+    print(
+        f"\nopening exploration: {explored_total} sampled moves over {stats.games} games "
+        f"({explored_total / max(stats.games, 1):.2f}/game), "
+        f"{novel_exits} games left the known DAG, "
+        f"{new_prefixes} new prefixes registered",
+        flush=True,
+    )
+    if index_writer is None:
+        print("ERROR: no opening prefix index -- every game was deterministic. "
+              "Build it with: py -3.12 training/opening_prefix_index.py --rebuild", flush=True)
+    elif explored_total == 0:
+        print("ERROR: temperature never fired. Games are deterministic and this batch "
+              "is worth nothing; do not treat it as generation.", flush=True)
+
     return stats, results
 
 

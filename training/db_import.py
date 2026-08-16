@@ -36,6 +36,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -50,9 +51,19 @@ if str(_TRAINING) not in sys.path:
 
 from titanium_training.paths import ENGINE_BIN, REPO_ROOT
 
-CANONICAL_DIR  = _TRAINING / "data" / "canonical"
-GAMES_DB_PATH  = CANONICAL_DIR / "games.db"
-LABELS_DB_PATH = CANONICAL_DIR / "labels.db"
+CANONICAL_DIR = _TRAINING / "data" / "canonical"
+_TEACHER = _TRAINING / "tools" / "claustro_teacher"
+if str(_TEACHER) not in sys.path:
+    sys.path.insert(0, str(_TEACHER))
+from turso_local import (  # noqa: E402
+    connect as turso_connect,
+    resolve_games_db,
+    resolve_labels_db,
+)
+
+# Resolved at import; call resolve_* again after migrate completes if needed.
+GAMES_DB_PATH = resolve_games_db()
+LABELS_DB_PATH = resolve_labels_db()
 WALLZ_GZ       = _TRAINING / "data" / "aditional imports" / "replays.jsonl.gz"
 ZEROINK_DIR    = _TRAINING / "data" / "zeroink_games"
 
@@ -177,10 +188,39 @@ END;
 # ─────────────────────────────────────────────────────────────────────────────
 
 def open_db(path: Path, schema: str) -> sqlite3.Connection:
+    """Open flywheel DB.
+
+    Prefers resolved Turso paths (``games_turso.db`` / ``labels_turso.db`` when
+    VACUUM migrate is complete). Connection uses stdlib sqlite3 while a live
+    VACUUM INTO holds locks that hang ``libsql`` on this host; cutover to
+    libsql is ``turso_local.connect`` once ``*_turso.db`` files are ready.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path, isolation_level=None, timeout=120)  # wait for stale WAL locks
-    con.execute("PRAGMA journal_mode=WAL")   # allows concurrent readers + serialized writers
-    con.execute("PRAGMA synchronous=NORMAL") # safe with WAL, faster than FULL
+    # After migrate: prefer libsql on *_turso.db (no VACUUM lock).
+    if path.name.endswith("_turso.db"):
+        try:
+            con = turso_connect(path, timeout=30.0, check_same_thread=False)
+            try:
+                con.isolation_level = None
+            except Exception:
+                pass
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            if hasattr(con, "executescript"):
+                con.executescript(schema)
+            else:
+                con.execute("SELECT 1")  # schema already present on migrated DB
+            return con  # type: ignore[return-value]
+        except Exception as exc:
+            raise RuntimeError(
+                f"Turso/libsql open failed for {path}: {exc}. "
+                "Do not fall back to legacy games.db/labels.db silently."
+            ) from exc
+
+    con = sqlite3.connect(path, isolation_level=None, timeout=120)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(schema)
     return con
 
@@ -300,6 +340,143 @@ def zeroink_move_to_alg(mc: dict) -> str | None:
 # Engine eval-batch
 # ─────────────────────────────────────────────────────────────────────────────
 
+def path_legalize_moves(moves: list[str]) -> tuple[list[str], str | None]:
+    """Iron wall: truncate ``moves`` to the longest Titanium-legal prefix.
+
+    Uses ``titanium path-scan`` (legal movegen + both-pawns-reach-goal).
+    Returns (kept_moves, drop_reason). drop_reason is None if fully legal.
+    """
+    if not moves:
+        return [], "empty_game"
+    if not Path(ENGINE_BIN).is_file():
+        raise FileNotFoundError(
+            f"TITANIUM_ENGINE_BIN missing for path legality gate: {ENGINE_BIN}"
+        )
+    line = "_gate " + " ".join(str(m) for m in moves) + "\n"
+    try:
+        proc = subprocess.run(
+            [str(ENGINE_BIN), "path-scan"],
+            input=line.encode("utf-8"),
+            capture_output=True,
+            cwd=str(REPO_ROOT),
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return [], "path_scan_timeout"
+    if proc.returncode not in (0,):
+        # path-scan exits 0 even on FAIL lines; nonzero is infra failure
+        err = proc.stderr.decode("utf-8", errors="replace")[:300]
+        return [], f"path_scan_failed:{err or proc.returncode}"
+    out = (proc.stdout.decode("utf-8", errors="replace").strip().splitlines() or [""])[0]
+    parts = out.split()
+    if not parts:
+        return [], "path_scan_empty"
+    if parts[0] == "OK":
+        return list(moves), None
+    # FAIL id ply=K reason=...
+    ply = None
+    reason = "illegal"
+    for p in parts[1:]:
+        if p.startswith("ply="):
+            try:
+                ply = int(p.split("=", 1)[1])
+            except ValueError:
+                ply = 0
+        elif p.startswith("reason="):
+            reason = p.split("=", 1)[1]
+    if ply is None:
+        return [], reason
+    kept = list(moves[: max(0, ply)])
+    if not kept:
+        return [], reason
+    return kept, reason
+
+
+def filter_batch_path_legal(
+    batch: list[tuple],
+) -> tuple[list[tuple], dict[str, int]]:
+    """Apply path-legal iron wall to a write_batch input list.
+
+    Each item is (game_id, moves, outcome_p0, nn_vals|None, source).
+    Illegal tails are truncated; empty leftovers are dropped.
+    """
+    stats = {"kept_full": 0, "truncated": 0, "rejected": 0}
+    if not batch:
+        return [], stats
+    if not Path(ENGINE_BIN).is_file():
+        raise FileNotFoundError(
+            f"TITANIUM_ENGINE_BIN missing for path legality gate: {ENGINE_BIN}"
+        )
+
+    proc = subprocess.Popen(
+        [str(ENGINE_BIN), "path-scan"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(REPO_ROOT),
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdin and proc.stdout
+    out: list[tuple] = []
+    try:
+        for game_id, moves, outcome_p0, nn_vals, source in batch:
+            moves = [str(m) for m in moves]
+            proc.stdin.write(f"{game_id} " + " ".join(moves) + "\n")
+            proc.stdin.flush()
+            resp = (proc.stdout.readline() or "").strip()
+            parts = resp.split()
+            if not parts:
+                stats["rejected"] += 1
+                continue
+            if parts[0] == "OK":
+                stats["kept_full"] += 1
+                out.append((game_id, moves, outcome_p0, nn_vals, source))
+                continue
+            ply = 0
+            for p in parts[1:]:
+                if p.startswith("ply="):
+                    try:
+                        ply = int(p.split("=", 1)[1])
+                    except ValueError:
+                        ply = 0
+            kept = moves[: max(0, ply)]
+            stats["truncated"] += 1
+            # A truncated game's OUTCOME was not observed at the truncation
+            # point -- the result belongs to the full game, which contained an
+            # illegal move. Storing the prefix with that outcome attached
+            # records a win nobody achieved at the stored position, and that is
+            # exactly what produced the 27,890 fabricated wins purged on
+            # 2026-08-16 (oracle_mixed alone: 61% of its decisive games).
+            #
+            # So truncated games are DROPPED, not salvaged. An illegal move
+            # means the generator is broken; quietly keeping a prefix is what
+            # hid that for months. The `truncated` counter is the signal to act
+            # on -- a non-zero value is a bug upstream, not normal attrition.
+            stats["rejected"] += 1
+            if stats["truncated"] <= 3:
+                print(
+                    f"  DROPPED {game_id}: illegal move at ply {ply} of {len(moves)}; "
+                    f"its outcome was not observed at that point and cannot be stored",
+                    flush=True,
+                )
+            continue
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    return out, stats
+
+
 def eval_batch_chunk(lines: list[str]) -> list[dict | None]:
     """One call to `titanium eval-batch`: N move-sequence lines → N eval JSON dicts."""
     if not lines:
@@ -352,6 +529,16 @@ def eval_prefixes_parallel(
     return {p: results[i] for i, p in enumerate(prefixes) if results[i] is not None}
 
 
+def path_legal_gate_enabled() -> bool:
+    """Iron wall is ON unless TITANIUM_REQUIRE_PATH_LEGAL is explicitly disabled."""
+    return os.environ.get("TITANIUM_REQUIRE_PATH_LEGAL", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Batch writer — processes one batch of games, commits, returns stats
 # ─────────────────────────────────────────────────────────────────────────────
@@ -362,14 +549,27 @@ def write_batch(
     batch: list[tuple],  # (game_id, moves, outcome_p0, nn_values|None, source)
     chunk_size: int,
     workers: int,
+    value_label_kind: str = "nn",
 ) -> tuple[int, int, int]:
-    """Write one batch of games to both DBs. Returns (n_games, n_pos, n_labels)."""
+    """Write one batch of games to both DBs. Returns (n_games, n_pos, n_labels).
+
+    Iron wall (default ON): every game is run through ``titanium path-scan``
+    before insert. Illegal moves (crossing walls, sealed goal path, etc.) are
+    truncated to the last legal ply; empty leftovers are rejected. Disable only
+    with ``TITANIUM_REQUIRE_PATH_LEGAL=0`` (tests/emergency).
+    """
+
+    working = list(batch)
+    if path_legal_gate_enabled():
+        working, _gate_stats = filter_batch_path_legal(working)
+        if not working:
+            return 0, 0, 0
 
     ensure_game_line_hashes(games_db)
     ts = now_utc()
     unique_batch: list[tuple] = []
     seen_hashes: set[str] = set()
-    for game_id, moves, outcome_p0, nn_vals, source in batch:
+    for game_id, moves, outcome_p0, nn_vals, source in working:
         line_hash = make_game_line_hash(moves)
         if line_hash in seen_hashes:
             continue
@@ -403,7 +603,7 @@ def write_batch(
     games_db.execute("BEGIN")
     labels_db.execute("BEGIN")
     try:
-        from label_resolution import merge_outcome_sample, stm_from_eval_cp
+        from label_resolution import merge_outcome_sample, pick_outcome_near_engine, stm_from_eval_cp
 
         for game_id, moves, outcome_p0, nn_vals, source, line_hash in unique_batch:
             pos_rows: list[tuple] = []
@@ -428,9 +628,15 @@ def write_batch(
                 outcome_stm = float(outcome_p0) if stm == 0 else float(-outcome_p0)
                 label_rows.append((key, f"{source}_outcome", outcome_stm))
 
-                # Soft NN value if available (already current-player perspective, -1..1)
-                if nn_vals is not None and k < len(nn_vals):
-                    label_rows.append((key, f"{source}_nn", float(nn_vals[k])))
+                # Soft value if available (already current-player perspective, -1..1).
+                # `value_label_kind` names what it IS. "search" = the root score of
+                # a real search at this position -- a target strictly better than
+                # the net's own depth-0 eval, which is what `*_engine` holds and
+                # why `*_engine` is excluded from training as self-distillation.
+                if nn_vals is not None and k < len(nn_vals) and nn_vals[k] is not None:
+                    label_rows.append(
+                        (key, f"{source}_{value_label_kind}", float(nn_vals[k]))
+                    )
 
                 eval_cp = rec.get("eval")
                 if eval_cp is not None:
@@ -455,6 +661,14 @@ def write_batch(
             games_db.executemany("INSERT OR IGNORE INTO game_moves VALUES (?,?,?,?)", move_rows)
             games_db.executemany("INSERT OR IGNORE INTO positions VALUES (?,?,?)", pos_rows)
 
+            # Soft anchors for this game (prefer *_nn, else *_engine) keyed by pos.
+            soft_by_pos: dict[str, float] = {}
+            for pk, lsrc, val in label_rows:
+                if lsrc.endswith("_nn"):
+                    soft_by_pos[pk] = float(val)
+                elif lsrc.endswith("_engine") and pk not in soft_by_pos:
+                    soft_by_pos[pk] = float(val)
+
             for pk, lsrc, val in label_rows:
                 if lsrc.endswith("_outcome"):
                     row = labels_db.execute(
@@ -462,12 +676,18 @@ def write_batch(
                         (pk, lsrc),
                     ).fetchone()
                     if row is not None:
-                        val = merge_outcome_sample(row[0], row[1], val)
+                        anchor = soft_by_pos.get(pk)
+                        if anchor is not None:
+                            val = pick_outcome_near_engine(
+                                float(row[0]), float(val), float(anchor), prior_n=int(row[1])
+                            )
+                        else:
+                            val = merge_outcome_sample(row[0], row[1], val)
                     labels_db.execute(
                         """
                         INSERT INTO labels(pos_key, source, value_stm, n_samples) VALUES (?,?,?,1)
                         ON CONFLICT(pos_key, source) DO UPDATE SET
-                          value_stm = (value_stm * n_samples + excluded.value_stm) / (n_samples + 1),
+                          value_stm = excluded.value_stm,
                           n_samples = n_samples + 1
                         """,
                         (pk, lsrc, val),

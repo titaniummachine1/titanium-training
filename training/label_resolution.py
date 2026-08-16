@@ -32,7 +32,7 @@ _SOURCE_RANK: tuple[tuple[str, int], ...] = (
     # pool_vs_ka_outcome/_engine and ka_nn are handled by the early ka-prefix
     # check in source_rank() above, not this table -- kept out to avoid two
     # sources of truth for the same rank.
-    ("wallz_outcome", 55),
+    ("claustro_selfplay_outcome", 38),
     ("overnight_selfplay_outcome", 70),
     ("pool_selfplay_engine", 85),
     ("pool_selfplay_outcome", 90),
@@ -41,6 +41,10 @@ _SOURCE_RANK: tuple[tuple[str, int], ...] = (
     ("selfplay_train_outcome", 100),
     ("selfplay_verify_outcome", 105),
     ("pool_generation_outcome", 110),
+    # wallz / human (incl. likely Ishtar-assisted): keep in DB for coverage +
+    # soft-relabel targets, but always yield to any higher teacher when present.
+    ("wallz_outcome", 900),
+    ("wallz_engine", 901),
 )
 
 _POOL_SELFPLAY_SOURCES: frozenset[str] = frozenset(
@@ -90,7 +94,9 @@ POOL_LOW_CONFIDENCE = _env_float("LABEL_POOL_LOW_CONFIDENCE", 0.05)
 # score signal, so blending it the same way would add noise, not information,
 # unlike Stockfish's own search score which is a real deep search.
 LABEL_LAMBDA_BLEND = _env_float("LABEL_LAMBDA_BLEND", 0.5)
-_EXTERNAL_SOFT_SOURCES: frozenset[str] = frozenset({"ishtar_nn", "ka_nn", "zeroink_nn", "friend_nn"})
+_EXTERNAL_SOFT_SOURCES: frozenset[str] = frozenset(
+    {"ishtar_nn", "claustro_nn", "ka_nn", "zeroink_nn", "friend_nn"}
+)
 # Opening positions get the SAME blending as everywhere else, deliberately --
 # they should get the highest-quality treatment (real Ishtar/Ka/zeroink data
 # blended in), not be excluded from it. A well-sampled outcome mean for a
@@ -99,12 +105,13 @@ _EXTERNAL_SOFT_SOURCES: frozenset[str] = frozenset({"ishtar_nn", "ka_nn", "zeroi
 
 
 # The only tiers _tier_for_source() can actually produce for a member of
-# _EXTERNAL_SOFT_SOURCES: "ishtar" (ishtar_nn), "ka" (ka_nn), "zeroink_soft"
-# (zeroink_nn and friend_nn both map here). Anything else falls back to the
-# flat LABEL_LAMBDA_BLEND default rather than trusted_tier_confidence's
-# unrelated 0.25 unknown-tier fallback, which would silently over-weight the
-# outcome side for a tier this function was never meant to see.
-_KNOWN_BLEND_TIERS: frozenset[str] = frozenset({"ishtar", "ka", "zeroink_soft"})
+# _EXTERNAL_SOFT_SOURCES: "ishtar" (ishtar_nn), "claustro" (claustro_nn),
+# "ka" (ka_nn), "zeroink_soft" (zeroink_nn and friend_nn both map here).
+# Anything else falls back to the flat LABEL_LAMBDA_BLEND default rather than
+# trusted_tier_confidence's unrelated 0.25 unknown-tier fallback, which would
+# silently over-weight the outcome side for a tier this function was never
+# meant to see.
+_KNOWN_BLEND_TIERS: frozenset[str] = frozenset({"ishtar", "claustro", "ka", "zeroink_soft"})
 
 
 def _lambda_for_tier(tier: str) -> float:
@@ -114,6 +121,14 @@ def _lambda_for_tier(tier: str) -> float:
     versus the outcome side of the blend."""
     from label_weights import trusted_tier_confidence
 
+    # Our OWN search at the data-generation time control (~depth 7 at 10ms) is a
+    # real signal but a shallow one, so it does not deserve the 0.5 default that
+    # external teachers get. 0.25 matches `selfplay.q_mix` in Claustrophobia's
+    # production config -- an AlphaZero Quoridor engine that beats Ka and
+    # Zero-Ink -- i.e. 25% search value, 75% game outcome. Raise it as the
+    # generation time control (and therefore search depth) rises.
+    if tier.startswith("titanium_search"):
+        return _env_float("LABEL_LAMBDA_SEARCH", 0.25)
     return trusted_tier_confidence(tier) if tier in _KNOWN_BLEND_TIERS else LABEL_LAMBDA_BLEND
 
 
@@ -126,12 +141,30 @@ def stm_from_eval_cp(eval_cp: float, *, scale: float = _EVAL_SCALE_CP) -> float:
 
 
 def source_rank(source: str) -> int:
+    # Human / wallz.gg: bottom priority so any strong teacher (Ishtar/Claustro/
+    # Ka/zeroink/friend/pool) wins and wallz stays a fill-in until relabeled.
+    # Checked first so wallz_engine does not hit the generic *_engine → 22 path.
+    if source.startswith("wallz"):
+        if source.endswith("_engine"):
+            return 901
+        return 900
     if "ishtar" in source:
         if source.endswith("_nn"):
             return 5
         if source.endswith("_engine"):
             return 8
         return 10
+    # Claustrophobia champion soft values: treat as near-Ishtar but NOT above.
+    # Hypothesis only (Ishtar ~200k params → Claustro likely ≥); unproven by
+    # gauntlet. Keep rank/confidence strictly under ishtar_* until measured.
+    if source.startswith("claustro_"):
+        if source.endswith("_nn"):
+            return 12
+        if source.endswith("_engine"):
+            return 14
+        if source == "claustro_selfplay_outcome":
+            return 38  # trusted measured outcome (champion vs champion)
+        return 40
     # Ka checked before the generic _nn/_engine fallback below -- otherwise
     # "ka_nn" would silently fall into the same rank as zeroink_nn (20)
     # instead of the deliberately-higher tier its own confidence (0.85 vs
@@ -142,6 +175,13 @@ def source_rank(source: str) -> int:
         if source.endswith("_engine"):
             return 18
         return 50  # pool_vs_ka_outcome, unchanged
+    # `*_search` is the root score of a REAL search at this position -- a
+    # strictly deeper signal than `*_engine`, which is the net's own depth-0
+    # eval and therefore self-distillation. Ranked above both generic soft
+    # sources so that, when present, it wins priority and triggers the
+    # Stockfish-style blend with the game outcome below.
+    if source.endswith("_search"):
+        return 19
     if source.endswith("_nn"):
         return 20
     if source.endswith("_engine"):
@@ -211,7 +251,8 @@ def _split_labels(
             if is_excluded_outcome_source(source):
                 continue
             outcomes.append((source, float(value), n_samples))
-        elif source.endswith("_nn") or source.endswith("_engine"):
+        elif (source.endswith("_nn") or source.endswith("_engine")
+              or source.endswith("_search")):
             soft.append((source, float(value), n_samples))
     soft.sort(key=lambda row: (source_rank(row[0]), row[0]))
     outcomes.sort(key=lambda row: (source_rank(row[0]), row[0]))
@@ -263,25 +304,39 @@ def resolve_pool_selfplay_target(
     *,
     anchor: float | None,
 ) -> float | None:
-    """Resolve one pool outcome row (source-local running mean, not cross-source)."""
+    """Resolve one pool outcome row (source-local running mean, not cross-source).
+
+    Mixed winners are never Quoridor draws. When a soft/engine anchor is
+    confident (``|anchor| >= POOL_LOW_CONFIDENCE``), pick the hard outcome
+    ``sign(anchor)`` (±1) — closest to what the teacher says — instead of
+    returning a fractional mean that collapses toward 0.
+    """
     mean = _clamp_stm(outcome_mean)
     if is_unanimous_pool_outcome(mean):
         return 1.0 if mean > 0 else -1.0
 
-    # Mixed winners — 0.0 is a 50/50 split, not a Quoridor draw.
+    # Mixed winners — dead zone: teacher unsure → discard (caller may keep mean).
     if anchor is not None and abs(_clamp_stm(anchor)) >= POOL_LOW_CONFIDENCE:
-        return _clamp_stm(anchor)
+        return 1.0 if float(anchor) > 0.0 else -1.0
     return None
 
 
 def _tier_for_source(source: str) -> str:
+    if source.startswith("wallz"):
+        return "wallz"
     if "ishtar" in source:
         return "ishtar"
+    if source.startswith("claustro_"):
+        if source.endswith("_outcome"):
+            return "claustro_selfplay"
+        return "claustro"
     # Same ordering fix as source_rank(): must precede the generic _nn/_engine
     # fallback below, or "ka_nn" silently lands in "zeroink_soft" instead of
     # its own "ka" tier (0.85 vs zeroink's 0.80 -- see label_weights.py).
     if source.startswith("ka_") or source.startswith("pool_vs_ka"):
         return "ka"
+    if source.endswith("_search"):
+        return "titanium_search"
     if source.endswith("_nn") or source.endswith("_engine"):
         if "zeroink" in source or source.startswith("friend"):
             return "zeroink_soft"
@@ -357,6 +412,19 @@ def resolve_position_label_bundle(
             # be excluded from it; a well-sampled opening outcome mean is if
             # anything more reliable (larger sample), not less.
             outcome_target = _resolve_outcome_target()
+            if outcome_target is None and tier.startswith("titanium_search"):
+                # `_resolve_outcome_target` deliberately skips pool self-play
+                # outcomes, because diluting an EXTERNAL teacher's score with a
+                # noisy in-house outcome would hurt. That reasoning inverts for
+                # our own search: here the outcome is the majority signal (75%)
+                # and the shallow search is the minority correction. Without
+                # this fallback the blend silently vanished and the target
+                # became the PURE search value -- self-distillation by a
+                # different route, and precisely the failure this label was
+                # added to avoid.
+                pool_row = _best_pool_outcome_row(outcomes)
+                if pool_row is not None:
+                    outcome_target = _clamp_stm(pool_row[1])
             if outcome_target is not None:
                 lam = _lambda_for_tier(tier)
                 target = _clamp_stm(lam * target + (1.0 - lam) * outcome_target)
@@ -425,6 +493,30 @@ def merge_outcome_sample(prior_value: float, prior_n: int, new_value: float) -> 
     return (float(prior_value) * n + float(new_value)) / (n + 1)
 
 
+def pick_outcome_near_engine(
+    prior_value: float,
+    new_value: float,
+    engine_eval_stm: float,
+    *,
+    prior_n: int = 1,
+) -> float:
+    """Merge conflicting hard outcomes using a soft/engine teacher anchor.
+
+    Dead zone (``|anchor| < POOL_LOW_CONFIDENCE``): fall back to running mean.
+    Otherwise keep the sample (±1 preferred) closest to ``sign(anchor)``.
+    """
+    anchor = _clamp_stm(engine_eval_stm)
+    if abs(anchor) < POOL_LOW_CONFIDENCE:
+        return merge_outcome_sample(prior_value, prior_n, new_value)
+
+    preferred = 1.0 if anchor > 0.0 else -1.0
+    candidates = (float(prior_value), float(new_value))
+    # Prefer hard ±1 when present; otherwise pick the value closer to preferred.
+    hard = [c for c in candidates if abs(abs(c) - 1.0) < 1e-9]
+    pool = hard if hard else list(candidates)
+    return min(pool, key=lambda c: abs(c - preferred))
+
+
 def resolve_position_labels(
     labels: list[tuple[str, float] | tuple[str, float, int]],
     *,
@@ -440,13 +532,3 @@ def resolve_position_labels(
         game_phase=game_phase,
     )
     return None if bundle is None else bundle.target
-
-
-def pick_outcome_near_engine(
-    prior_value: float,
-    new_value: float,
-    engine_eval_stm: float,
-) -> float:
-    """Deprecated import helper — kept for callers; prefer ``merge_outcome_sample``."""
-    del engine_eval_stm
-    return merge_outcome_sample(float(prior_value), 1, float(new_value))
