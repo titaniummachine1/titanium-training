@@ -69,6 +69,15 @@ ZEROINK_DIR    = _TRAINING / "data" / "zeroink_games"
 
 COL = "abcdefghi"   # column letters a-i
 
+try:
+    import numpy as _np
+    from build_feature_cache import record_to_fv as _record_to_fv
+except Exception as _exc:  # pragma: no cover - features are an optimisation
+    _np = None
+    _record_to_fv = None
+    print(f"NOTE: feature caching disabled ({_exc}); cache builds will "
+          f"featurize from scratch", flush=True)
+
 
 def aggregate_outcome_label(prior_values: list[float], new_value: float) -> float:
     """Running mean for duplicate ``pos_key`` rows (matches labels INSERT ON CONFLICT).
@@ -152,7 +161,13 @@ LABELS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS positions (
     pos_key       TEXT PRIMARY KEY,
     position_data BLOB    NOT NULL,
-    side_to_move  INTEGER NOT NULL
+    side_to_move  INTEGER NOT NULL,
+    -- float32 feature vector (FV_LEN floats), computed ONCE here at import.
+    -- It is a pure function of position_data, so re-deriving it on every
+    -- training cycle was ~11 minutes per cycle of pure waste. The target slot
+    -- fv[0] is stored ZERO: the target comes from label resolution and changes
+    -- as labels arrive, the features do not.
+    feature_vec   BLOB
 );
 
 CREATE TABLE IF NOT EXISTS labels (
@@ -211,6 +226,7 @@ def open_db(path: Path, schema: str) -> sqlite3.Connection:
                 con.executescript(schema)
             else:
                 con.execute("SELECT 1")  # schema already present on migrated DB
+            migrate_columns(con)
             return con  # type: ignore[return-value]
         except Exception as exc:
             raise RuntimeError(
@@ -222,7 +238,40 @@ def open_db(path: Path, schema: str) -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(schema)
+    migrate_columns(con)
     return con
+
+
+def migrate_columns(con) -> list[str]:
+    """Add columns the schema declares but an existing table is missing.
+
+    `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists, so
+    a new column in a SCHEMA constant above would silently never appear on the
+    live databases. Doing it by hand in a shell is worse: it works once, on one
+    machine, and is forgotten. This runs on every open, is idempotent, and is
+    the ONLY place column migrations belong.
+
+    Returns the columns it added, so callers can log them.
+    """
+    added: list[str] = []
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(positions)")}
+    except Exception:
+        return added
+    if not cols:
+        return added
+    if "feature_vec" not in cols:
+        # float32 feature vector for this position, computed once at import.
+        # See LABELS_SCHEMA for why it is stored and why fv[0] is left zero.
+        con.execute("ALTER TABLE positions ADD COLUMN feature_vec BLOB")
+        added.append("positions.feature_vec")
+    if added:
+        try:
+            con.commit()
+        except Exception:
+            pass
+        print(f"  schema migrated: added {', '.join(added)}", flush=True)
+    return added
 
 
 def now_utc() -> str:
@@ -609,6 +658,7 @@ def write_batch(
             pos_rows: list[tuple] = []
             move_rows: list[tuple] = []
             label_rows: list[tuple] = []
+            feature_blobs: dict[str, bytes] = {}
             ok = True
 
             for k, move_alg in enumerate(moves):
@@ -623,6 +673,14 @@ def write_batch(
 
                 pos_rows.append((key, data, stm))
                 move_rows.append((game_id, k, key, move_alg))
+                if _record_to_fv is not None and key not in feature_blobs:
+                    try:
+                        fv = _record_to_fv(rec, 0.0)
+                        if fv is not None:
+                            feature_blobs[key] = _np.asarray(
+                                fv, dtype=_np.float32).tobytes()
+                    except Exception:
+                        pass
 
                 # Hard outcome (flipped to current-player perspective)
                 outcome_stm = float(outcome_p0) if stm == 0 else float(-outcome_p0)
@@ -712,7 +770,11 @@ def write_batch(
                         """,
                         (pk, lsrc, val),
                     )
-            labels_db.executemany("INSERT OR IGNORE INTO positions VALUES (?,?,?)", pos_rows)
+            labels_db.executemany(
+                "INSERT OR IGNORE INTO positions(pos_key,position_data,side_to_move,feature_vec) "
+                "VALUES (?,?,?,?)",
+                [(k, d, stm, feature_blobs.get(k)) for (k, d, stm) in pos_rows],
+            )
 
             n_games += 1
             n_pos += len(pos_rows)

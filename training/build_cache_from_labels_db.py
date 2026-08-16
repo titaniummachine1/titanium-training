@@ -97,7 +97,7 @@ def main() -> int:
         params = excluded
     cur = con.execute(
         f"""
-        SELECT l.pos_key, l.source, l.value_stm, l.n_samples, p.position_data
+        SELECT l.pos_key, l.source, l.value_stm, l.n_samples, p.position_data, p.feature_vec
         FROM labels l
         JOIN positions p ON p.pos_key = l.pos_key
         {where}
@@ -120,6 +120,9 @@ def main() -> int:
 
     cur_key = None
     cur_data = None
+    cur_feat = None
+    reused = [0]
+    computed = [0]
     cur_labels: list[tuple[str, float, int]] = []
     cur_n = 0
 
@@ -138,7 +141,21 @@ def main() -> int:
         if bundle is None:
             return
         target = (float(bundle.target) + 1.0) / 2.0
-        fv = record_to_fv(rec, target)
+        # Reuse the vector stored on the position row when it is there. It is a
+        # pure function of the record, so recomputing it every cycle was ~11
+        # minutes per cycle of identical work. Only fv[0] (the target) differs
+        # between cycles, and that is filled in here.
+        fv = None
+        if cur_feat:
+            arr = np.frombuffer(cur_feat, dtype=np.float32)
+            if arr.size == FV_LEN:
+                fv = arr.copy()
+                fv[0] = target
+                reused[0] += 1
+        if fv is None:
+            fv = record_to_fv(rec, target)
+            if fv is not None:
+                computed[0] += 1
         if fv is None:
             failed += 1
             return
@@ -150,12 +167,13 @@ def main() -> int:
             print(f"    featurized {n_total:,} positions "
                   f"({seen_positions:,} seen, {failed:,} failed)", flush=True)
 
-    for pos_key, source, value_stm, n_samples, data in cur:
+    for pos_key, source, value_stm, n_samples, data, feat in cur:
         k = str(pos_key)
         if k != cur_key:
             flush_position()
             cur_key = k
             cur_data = data
+            cur_feat = feat
             cur_labels = []
             cur_n = 0
         cur_labels.append((str(source), float(value_stm), int(n_samples or 1)))
@@ -167,6 +185,12 @@ def main() -> int:
     if n_total == 0:
         raise RuntimeError("no positions featurized")
     print(f"  featurized {n_total:,} positions ({failed:,} failed)", flush=True)
+    # Say where the vectors came from. If `reused` stays 0 while the corpus
+    # grows, positions are being stored without their feature_vec and every
+    # cycle is paying the full recompute again -- the exact waste this column
+    # exists to remove.
+    print(f"    reused {reused[0]:,} stored vectors, computed {computed[0]:,} fresh"
+          f"  ({reused[0] / max(n_total, 1):.1%} reused)", flush=True)
 
     # positions.bin was written incrementally above.
 
