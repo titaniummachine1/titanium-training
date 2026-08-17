@@ -470,6 +470,50 @@ def stage_train(cache_dir: Path, out_dir: Path, seed_weights: Path,
             **assert_training_dominated(out_dir, _stage_s)}
 
 
+def prepare_match_dir(out_dir: Path, identity: dict) -> bool:
+    """Make `out_dir` safe to run a match in. Returns True if a resume is legitimate.
+
+    parallel_engine_match.py RESUMES from results_shard_*.jsonl left in its
+    out-dir. That is correct after a crash and catastrophic otherwise: on
+    2026-08-18 a re-run of train_gate_ab reported 485W/514L in 0.5 SECONDS with
+    "resumed_games": 1000, having replayed nothing -- it re-reported the previous
+    run's games as this run's result, with a plausible duration in the log.
+
+    That time it was harmless (deterministic training, byte-identical nets, so
+    the resumed score was the right score). The failure it hides is not: run a
+    DIFFERENT net into the same directory -- which is exactly what an A/B does,
+    one dir per variant name, re-run after every change -- and it reports the old
+    net's score as the new one's. A byte-identical-WEIGHTS check cannot catch it;
+    the weights differ, it is the GAMES that are stale.
+
+    So a resume is allowed only when the run being resumed is provably the SAME
+    measurement. `identity` should name everything that changes the answer: both
+    weight files, the engine binary, and the match parameters.
+    """
+    id_file = out_dir / "match_identity.json"
+    prior = None
+    if out_dir.is_dir():
+        if id_file.is_file():
+            try:
+                prior = json.loads(id_file.read_text(encoding="utf-8"))
+            except Exception:
+                prior = None
+        if prior != identity:
+            stale = sorted(out_dir.glob("results_shard_*.jsonl")) + \
+                    sorted(out_dir.glob("status.json"))
+            if stale:
+                why = "no match_identity.json" if prior is None else "identity changed"
+                print(f"    discarding {len(stale)} stale match file(s) in "
+                      f"{out_dir.name} ({why}) -- they were played by a "
+                      f"different net/engine/seed, and resuming them would "
+                      f"report that run's score as this one's", flush=True)
+            for p in stale:
+                p.unlink()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    id_file.write_text(json.dumps(identity, indent=2), encoding="utf-8")
+    return prior == identity
+
+
 def stage_gate(candidate: Path, champion: Path, games: int, move_time: float,
                workers: int, out_dir: Path, seed: int) -> dict:
     # Two identical nets score 0.5 and the run reads as "the change did nothing"
@@ -511,27 +555,7 @@ def stage_gate(candidate: Path, champion: Path, games: int, move_time: float,
         "engine_sha": _sha(Path(ENGINE_BIN)),
         "games": games, "move_time": move_time, "seed": seed,
     }
-    id_file = out_dir / "gate_identity.json"
-    prior = None
-    if out_dir.is_dir():
-        if id_file.is_file():
-            try:
-                prior = json.loads(id_file.read_text(encoding="utf-8"))
-            except Exception:
-                prior = None
-        if prior != identity:
-            stale = sorted(out_dir.glob("results_shard_*.jsonl")) + \
-                    sorted(out_dir.glob("status.json"))
-            if stale:
-                why = "no gate_identity.json" if prior is None else "identity changed"
-                print(f"    discarding {len(stale)} stale gate file(s) in "
-                      f"{out_dir.name} ({why}) -- they were played by a "
-                      f"different net/engine/seed and resuming them would "
-                      f"report that run's score as this one's", flush=True)
-            for p in stale:
-                p.unlink()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    id_file.write_text(json.dumps(identity, indent=2), encoding="utf-8")
+    resumable = prepare_match_dir(out_dir, identity)
 
     cmd = [*PY, str(_REPO / "tools" / "binary_match" / "parallel_engine_match.py"),
            "--engine-a", "titanium-v19", "--engine-b", "titanium-v19",
@@ -559,7 +583,7 @@ def stage_gate(candidate: Path, champion: Path, games: int, move_time: float,
     # it found them somewhere we did not clear, and this score belongs to some
     # other run.
     _resumed = int(st.get("resumed_games", 0) or 0)
-    if prior != identity and _resumed:
+    if not resumable and _resumed:
         raise StageFailed(
             f"gate reported {_resumed:,} RESUMED games on a run whose stale "
             f"results were just discarded. It is scoring games this candidate "
@@ -582,6 +606,21 @@ def stage_beat_main(champion: Path, games: int, move_time: float, workers: int,
     """
     if not MAIN_BIN.is_file():
         return {"beat_main": None, "beat_main_note": f"missing {MAIN_BIN.name}"}
+    # Same stale-resume hazard as stage_gate, and worse here: this is the number
+    # that decides a MERGE, and the champion net changes every cycle while the
+    # out_dir name does not.
+    import hashlib
+
+    def _sha(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    resumable = prepare_match_dir(out_dir, {
+        "branch_weights_sha": _sha(champion),
+        "main_weights_sha": _sha(Path(MAIN_WEIGHTS)),
+        "branch_engine_sha": _sha(Path(ENGINE_BIN)),
+        "main_engine_sha": _sha(Path(MAIN_BIN)),
+        "games": games, "move_time": move_time, "seed": seed,
+    })
     cmd = [*PY, str(_REPO / "tools" / "binary_match" / "parallel_engine_match.py"),
            "--engine-a", "titanium-v19", "--engine-b", "titanium-v19",
            "--engine-bin-a", str(ENGINE_BIN), "--engine-bin-b", str(MAIN_BIN),
@@ -601,6 +640,10 @@ def stage_beat_main(champion: Path, games: int, move_time: float, workers: int,
     n = w + l + d
     if n == 0:
         return {"beat_main": None, "beat_main_note": "zero decided games"}
+    if not resumable and int(st.get("resumed_games", 0) or 0):
+        return {"beat_main": None,
+                "beat_main_note": "scored RESUMED games after its stale results "
+                                  "were discarded -- these are not this net's games"}
     lb = wilson_lb(w + 0.5 * d, n)
     return {"beat_main_games": n, "beat_main_score": round((w + 0.5 * d) / n, 4),
             "beat_main_lb95": round(lb, 4), "beat_main": bool(lb > 0.5)}
