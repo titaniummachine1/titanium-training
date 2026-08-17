@@ -218,6 +218,25 @@ def dag_width(ply: int = 6, min_visits: int = 10) -> int:
         return -1
 
 
+def dag_nodes_total() -> int:
+    """Total nodes stored in the opening DAG, any ply, any visit count.
+
+    Exists to prove a save actually landed. On Windows the worker mmaps blocked
+    the rmtree/rename, so ~500 new lines per cycle were written to `.tmp` and
+    silently discarded -- generation reported "507 new prefixes" for four
+    straight cycles while the tree never grew by one node. A per-ply width can
+    legitimately stay flat; the TOTAL cannot, if anything was really stored.
+    """
+    try:
+        import numpy as np
+        from opening_dag import OpeningDag
+
+        return int(np.asarray(OpeningDag(DAG_DIR)._keys).size)
+    except Exception as exc:
+        log(f"  (dag node count unavailable: {exc})")
+        return -1
+
+
 # ---------------------------------------------------------------------------
 # stages
 # ---------------------------------------------------------------------------
@@ -283,6 +302,7 @@ def stage_generate(games: int, threads: int, move_time: float, champion: Path,
                    previous: Path) -> dict:
     g0, l0 = corpus_counts()
     w0 = dag_width()
+    nodes0 = dag_nodes_total()
     cmd = [*PY, str(_TRAINING / "self_play_overnight.py"),
            "--games", str(games), "--threads", str(threads),
            "--time", str(move_time), "--stream-db",
@@ -318,8 +338,25 @@ def stage_generate(games: int, threads: int, move_time: float, champion: Path,
             m = re.search(r"([\d,]+) new prefixes", ln)
             if m:
                 stats["new_prefixes"] = int(m.group(1).replace(",", ""))
+    # A reported new prefix that did not reach the DAG is worse than useless: the
+    # log says exploration is working, the tree is frozen, and every later cycle
+    # regenerates the same games. Prove the save landed.
+    nodes1 = dag_nodes_total()
+    new_prefixes = int(stats.get("new_prefixes") or 0)
+    if nodes0 >= 0 and nodes1 >= 0:
+        log(f"    dag nodes {nodes0:,} -> {nodes1:,} (+{nodes1 - nodes0:,})")
+        if new_prefixes >= 100 and nodes1 <= nodes0:
+            raise StageFailed(
+                f"generation reported {new_prefixes:,} new prefixes but the DAG "
+                f"still holds {nodes1:,} nodes ({nodes0:,} before).\n"
+                f"The save did not land -- on Windows a worker mmap blocks the "
+                f"rename and the new lines go to .tmp and are discarded. The "
+                f"tree cannot widen, so the next cycles would regenerate the "
+                f"same games. Fix the save before generating more.")
+
     return {"games_added": added_games, "labels_added": added_labels,
             "dag_width_before": w0, "dag_width_after": w1,
+            "dag_nodes_before": nodes0, "dag_nodes_after": nodes1,
             "dag_ply7_after": dag_width(ply=7, min_visits=1), **stats}
 
 
@@ -344,7 +381,9 @@ def stage_cache(cache_dir: Path, cycle: int, full_every: int = 10) -> dict:
     full = (not have_cache) or (cycle > 1 and cycle % full_every == 0)
     cmd = [*PY, str(_TRAINING / "build_cache_from_labels_db.py"),
            "--labels-db", str(LABELS_DB), "--cache-dir", str(cache_dir)]
-    cmd += ["--force"] if full else ["--incremental"]
+    # The loop's periodic full rebuild is a DELIBERATE target refresh, so it
+    # carries the confirmation the builder now demands. Nothing else should.
+    cmd += ["--force", "--rebuild-features"] if full else ["--incremental"]
     rc, tail = run(cmd, timeout=6 * 3600)
     meta = cache_dir / "meta.json"
     if rc != 0 or not meta.is_file():
@@ -358,6 +397,58 @@ def stage_cache(cache_dir: Path, cycle: int, full_every: int = 10) -> dict:
             "cache_mode": "full" if full else "incremental"}
 
 
+def training_seconds(out_dir: Path) -> tuple[float, int]:
+    """Seconds the trainer reports it spent training, and how many epochs.
+
+    Read from the trainer's own `epoch_diagnostics_*.json`, so it is the
+    optimizer's measurement rather than the stage's wall clock.
+    """
+    total = 0.0
+    n = 0
+    for p in sorted(out_dir.glob("epoch_diagnostics_*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        total += float(d.get("train_seconds") or 0.0)
+        total += float(d.get("val_seconds") or 0.0)
+        n += 1
+    return total, n
+
+
+def assert_training_dominated(out_dir: Path, stage_seconds: float) -> dict:
+    """Refuse a 'training' stage that mostly did not train.
+
+    Cycle 1's train stage took 2,688 s. Its own diagnostics say 61 s + 31 s of
+    that was training; the other 43 MINUTES was re-featurizing 400k positions
+    the corpus had already featurized. Nothing failed, nothing warned, and the
+    number was read for weeks as "training is slow". A stage that spends its
+    time somewhere other than the optimizer now says so and stops.
+    """
+    train_s, n_ep = training_seconds(out_dir)
+    if n_ep == 0:
+        log("    WARNING: no epoch_diagnostics_*.json -- cannot verify the stage "
+            "spent its time training")
+        return {"train_seconds": None, "train_time_share": None}
+    share = train_s / stage_seconds if stage_seconds > 0 else 1.0
+    log(f"    training {train_s:.0f}s of {stage_seconds:.0f}s stage "
+        f"({share:.0%}) over {n_ep} epoch(s)")
+    if share < 0.20:
+        raise StageFailed(
+            f"only {share:.0%} of the {stage_seconds:.0f}s train stage was "
+            f"training ({train_s:.0f}s over {n_ep} epochs).\n"
+            f"The rest went somewhere else -- featurization, loading or an "
+            f"engine call. Feature vectors are a pure function of the record "
+            f"and are computed ONCE, ever; a train stage that recomputes them "
+            f"is broken, not slow. Find where the time went before running "
+            f"more cycles.")
+    if share < 0.50:
+        log(f"    WARNING: {1 - share:.0%} of the train stage was not training. "
+            f"Expected for a cold 12 GB memmap, suspicious otherwise.")
+    return {"train_seconds": round(train_s, 1),
+            "train_time_share": round(share, 4)}
+
+
 def stage_train(cache_dir: Path, out_dir: Path, seed_weights: Path,
                 epochs: int, lr: float, batch: int) -> dict:
     if out_dir.exists():
@@ -368,16 +459,80 @@ def stage_train(cache_dir: Path, out_dir: Path, seed_weights: Path,
            "--weights", str(seed_weights), "--qat", "--cpu",
            "--epochs", str(epochs), "--batch", str(batch), "--lr", str(lr),
            "--val-split", "0.05", "--min-val", "64", "--seed", "1"]
+    _t0 = time.time()
     rc, tail = run(cmd, timeout=12 * 3600)
+    _stage_s = time.time() - _t0
     cand = out_dir / "net_weights_best.bin"
     if rc != 0 or not cand.is_file():
         raise StageFailed(f"training exited {rc}; candidate "
                           f"{'exists' if cand.is_file() else 'MISSING'}\n{tail}")
-    return {"candidate": str(cand)}
+    return {"candidate": str(cand),
+            **assert_training_dominated(out_dir, _stage_s)}
 
 
 def stage_gate(candidate: Path, champion: Path, games: int, move_time: float,
                workers: int, out_dir: Path, seed: int) -> dict:
+    # Two identical nets score 0.5 and the run reads as "the change did nothing"
+    # rather than "the change never reached the binary". That is the same class of
+    # error as gating two 'different' engine binaries that were byte-identical --
+    # cheap to check, expensive to misread. 1000 games at 10 ms is ~2 minutes of
+    # measurement; this costs milliseconds.
+    import hashlib
+
+    def _sha(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    if not candidate.is_file() or not champion.is_file():
+        raise StageFailed(
+            f"gate needs two weight files; candidate "
+            f"{'ok' if candidate.is_file() else 'MISSING'}, champion "
+            f"{'ok' if champion.is_file() else 'MISSING'}")
+    if _sha(candidate) == _sha(champion):
+        raise StageFailed(
+            f"candidate and champion weights are BYTE-IDENTICAL "
+            f"({candidate.name} == {champion.name}).\n"
+            f"This gate would score ~0.5 and be read as 'no improvement' when "
+            f"the truth is that training's output never reached the gate. Check "
+            f"the export step.")
+    # The match tool RESUMES from results_shard_*.jsonl left in out_dir. That is
+    # correct after a crash and catastrophic otherwise: on 2026-08-18 a re-run of
+    # train_gate_ab reported 485W/514L in 0.5 SECONDS with "resumed_games": 1000,
+    # having replayed nothing. The numbers happened to be right that time only
+    # because training is deterministic and the nets were identical -- gate a
+    # DIFFERENT candidate into the same out_dir and it reports the previous net's
+    # score as this net's, with full confidence and a plausible duration.
+    #
+    # So resuming is allowed only when the run being resumed is provably the SAME
+    # measurement: same two nets, same engine, same games/time/seed. Anything else
+    # is a different question and its games are discarded.
+    identity = {
+        "candidate_sha": _sha(candidate),
+        "champion_sha": _sha(champion),
+        "engine_sha": _sha(Path(ENGINE_BIN)),
+        "games": games, "move_time": move_time, "seed": seed,
+    }
+    id_file = out_dir / "gate_identity.json"
+    prior = None
+    if out_dir.is_dir():
+        if id_file.is_file():
+            try:
+                prior = json.loads(id_file.read_text(encoding="utf-8"))
+            except Exception:
+                prior = None
+        if prior != identity:
+            stale = sorted(out_dir.glob("results_shard_*.jsonl")) + \
+                    sorted(out_dir.glob("status.json"))
+            if stale:
+                why = "no gate_identity.json" if prior is None else "identity changed"
+                print(f"    discarding {len(stale)} stale gate file(s) in "
+                      f"{out_dir.name} ({why}) -- they were played by a "
+                      f"different net/engine/seed and resuming them would "
+                      f"report that run's score as this one's", flush=True)
+            for p in stale:
+                p.unlink()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    id_file.write_text(json.dumps(identity, indent=2), encoding="utf-8")
+
     cmd = [*PY, str(_REPO / "tools" / "binary_match" / "parallel_engine_match.py"),
            "--engine-a", "titanium-v19", "--engine-b", "titanium-v19",
            "--engine-bin-a", str(ENGINE_BIN), "--engine-bin-b", str(ENGINE_BIN),
@@ -399,6 +554,16 @@ def stage_gate(candidate: Path, champion: Path, games: int, move_time: float,
         raise StageFailed(
             "gate played ZERO decided games. A gate that scores nothing is the "
             "match_eval.py failure repeating.\n" + tail)
+    # A fresh measurement cannot have resumed anything: we just deleted the only
+    # results files in this directory. If the tool still reports resumed games,
+    # it found them somewhere we did not clear, and this score belongs to some
+    # other run.
+    _resumed = int(st.get("resumed_games", 0) or 0)
+    if prior != identity and _resumed:
+        raise StageFailed(
+            f"gate reported {_resumed:,} RESUMED games on a run whose stale "
+            f"results were just discarded. It is scoring games this candidate "
+            f"never played. out_dir={out_dir}")
     if st.get("ponder_a") or st.get("ponder_b"):
         raise StageFailed(f"pondering was ON during the gate: {st}")
     score = (w + 0.5 * d) / n
@@ -465,6 +630,14 @@ def main() -> int:
                          "and seeding from h=32 trains the old architecture and "
                          "leaves the 121 walls-in-hand rows at h=32.")
     ap.add_argument("--promote-lb", type=float, default=0.5)
+    ap.add_argument("--generate-only", action="store_true",
+                    help="Generate games and stop there -- no cache, train or "
+                         "gate. Use when the TARGETS are known-broken: the games "
+                         "and outcomes stay fully usable (the phase discount is "
+                         "computed later from move_num and move_count, which are "
+                         "already stored), while training on them only produces "
+                         "another loss. Puts ~100%% of wall time into data "
+                         "instead of ~65%%.")
     ap.add_argument("--beat-main-games", type=int, default=1000,
                     help="Games for the branch-vs-main check after a promotion.")
     args = ap.parse_args()
@@ -523,6 +696,13 @@ def main() -> int:
                 f"{rec.get('new_prefixes','?')} new prefixes; "
                 f"tree ply7={rec.get('dag_ply7_after','?')} (widening is here, "
                 f"NOT plies 1-6 which the book only replays)")
+
+            if args.generate_only:
+                rec["elapsed_sec"] = round(time.time() - t0, 1)
+                rec["cache_mode"] = "skipped (generate-only)"
+                record_cycle(rec)
+                log(f"  generate-only: cycle done in {rec['elapsed_sec']/60:.1f} min")
+                continue
 
             log("  build cache ...")
             rec |= stage_cache(RUN_DIR / "cache", cycle)
