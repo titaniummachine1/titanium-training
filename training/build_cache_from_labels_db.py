@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -34,14 +36,20 @@ def main() -> int:
     ap.add_argument("--cache-dir", type=Path, required=True)
     ap.add_argument("--val-fraction", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=20260625)
-    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="DELETE the cache and rebuild every position from "
+                         "scratch. Almost never what you want -- see "
+                         "--rebuild-features. Refuses to run on its own.")
+    ap.add_argument("--rebuild-features", action="store_true",
+                    help="Confirms you really mean --force. Required with it.")
     ap.add_argument("--incremental", action="store_true",
-                    help="Append only positions not already in the cache. The "
-                         "feature vectors are already stored on the position "
-                         "rows, so a full rebuild re-reads and re-writes the "
-                         "ENTIRE corpus every cycle to add one cycle's games. "
-                         "Targets of already-cached positions are left as they "
-                         "were; run without this periodically to refresh them.")
+                    help="THE DEFAULT when a complete cache already exists -- you "
+                         "do not need to pass this. Appends only positions not "
+                         "already cached. Feature vectors live on the position "
+                         "rows, so a full rebuild re-reads the ENTIRE corpus to "
+                         "add one cycle's games. Targets of already-cached "
+                         "positions keep the value they had; --force "
+                         "--rebuild-features refreshes them corpus-wide.")
     ap.add_argument("--exclude-sources",
                     default="oracle_mixed_outcome,oracle_selfplay_outcome,"
                             "oracle_selfplay_engine,oracle_mixed_engine,"
@@ -64,6 +72,76 @@ def main() -> int:
                          "one you get by forgetting to pass it.")
     args = ap.parse_args()
 
+    # ── STOP. A full rebuild is almost never what you want. ──────────────────
+    #
+    # Feature vectors live on the position rows (positions.feature_vec) and are
+    # a pure function of the record, so they are computed ONCE, EVER. A full
+    # rebuild re-reads and re-writes the entire corpus -- ~25 minutes at 1.9M
+    # positions -- to add one cycle's games. `--incremental` appends only what
+    # is new and takes seconds.
+    #
+    # A CHANGED ENGINE HASH IS NOT A REASON TO REBUILD. That mistake cost ~50
+    # minutes on 2026-08-17: the engine was rebuilt for a node-limit fix that
+    # touches the `go` parser and the search stop condition, nothing that feeds
+    # featurization, and the cache was nuked anyway "because the stamp moved".
+    # Rebuild only when something that actually PRODUCES features changed --
+    # eval, CAT, the feature schema, or record_to_fv itself.
+    if args.force and not args.rebuild_features:
+        raise SystemExit(
+            "\n"
+            "  REFUSING --force.\n"
+            "\n"
+            "  This DELETES the cache and re-reads every position in the corpus.\n"
+            "  You almost certainly want --incremental instead: feature vectors\n"
+            "  are stored on the position rows, so new games cost seconds.\n"
+            "\n"
+            "  A full rebuild is correct ONLY when the features themselves changed:\n"
+            "    - eval / CAT / field-plane code\n"
+            "    - the feature schema or record_to_fv\n"
+            "    - targets need refreshing corpus-wide\n"
+            "\n"
+            "  A different engine binary hash on its own is NOT a reason.\n"
+            "\n"
+            "  If you are certain, re-run with:  --force --rebuild-features\n")
+    if args.force and args.rebuild_features:
+        print("  FULL REBUILD: discarding the cache and re-reading the entire "
+              "corpus. This is the slow path; --incremental is the normal one.",
+              flush=True)
+
+    # ── One build at a time, enforced. ───────────────────────────────────────
+    #
+    # A note in CLAUDE.md does not stop a second build being launched. On
+    # 2026-08-17 two collided on positions.bin (PermissionError, WinError 32)
+    # and killing them discarded 600k positions of finished work. The lock
+    # carries the owning pid so a crashed build does not wedge the next one.
+    _lock = args.cache_dir / "BUILD_IN_PROGRESS.lock"
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    if _lock.is_file():
+        try:
+            _owner = int(_lock.read_text(encoding="utf-8").split()[0])
+        except Exception:
+            _owner = -1
+        _alive = False
+        if _owner > 0:
+            try:
+                import subprocess as _sp
+                _out = _sp.run(["tasklist", "/FI", f"PID eq {_owner}", "/NH"],
+                               capture_output=True, text=True, timeout=30).stdout
+                _alive = str(_owner) in _out
+            except Exception:
+                _alive = True          # cannot tell -> assume it is running
+        if _alive:
+            raise SystemExit(
+                f"\n  REFUSING: another cache build (pid {_owner}) is already "
+                f"running against\n  {args.cache_dir}\n\n"
+                f"  Two builds collide on positions.bin and BOTH lose their work.\n"
+                f"  Wait for it, or kill pid {_owner} first.\n")
+        print(f"  stale lock from dead pid {_owner}; taking over", flush=True)
+    _lock.write_text(f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')}\n",
+                     encoding="utf-8")
+    import atexit as _atexit
+    _atexit.register(lambda: _lock.unlink(missing_ok=True))
+
     if not args.labels_db.is_file():
         raise FileNotFoundError(args.labels_db)
     cache_dir = args.cache_dir
@@ -72,9 +150,41 @@ def main() -> int:
     # whole point. Without this exemption the guard rejected every incremental
     # run, and a test that only compared the resulting files "passed" because
     # the failed run left the previous build untouched.
-    if any(cache_dir.iterdir()) and not args.force and not args.incremental:
-        raise RuntimeError(f"{cache_dir} is not empty; pass --force to overwrite "
-                           f"or --incremental to append")
+    # INCREMENTAL IS THE DEFAULT. Appending is the correct action in every
+    # routine case, so it is what happens when nobody says otherwise -- the
+    # operator should have to ask for the expensive path, not remember to avoid
+    # it. Requiring a flag for the cheap behaviour is what put `--force` in
+    # people's fingers, and `--force` deletes a finished cache.
+    _usable_cache = all((cache_dir / n).is_file() for n in
+                        ("positions.bin", "row_position_keys.npy", "meta.json"))
+    if _usable_cache and not args.force and not args.incremental:
+        args.incremental = True
+        print("  no mode given -> INCREMENTAL (the default): keeping the "
+              "existing cache and appending only new positions.\n"
+              "  A full rebuild would re-read the entire corpus to add one "
+              "cycle; it needs --force --rebuild-features and a real reason "
+              "(schema or record_to_fv changed).", flush=True)
+    # The concurrency lock (BUILD_IN_PROGRESS.lock) is written by THIS process
+    # further up, before we get here, so it must not count as pre-existing
+    # content -- otherwise a build into a brand-new empty directory sees one
+    # file, concludes "partial cache from a dead build", and refuses. That made
+    # a first-ever build of any new cache dir impossible, and the suggested fix
+    # (--force --rebuild-features) is the expensive full-rebuild path, on a
+    # directory that had nothing in it to rebuild.
+    _residue = sorted(p.name for p in cache_dir.iterdir()
+                      if p.name != "BUILD_IN_PROGRESS.lock")
+    if _residue and not _usable_cache and not args.force and not args.incremental:
+        # Non-empty but NOT usable: a partial/dead build. Appending to it would
+        # produce a cache whose rows do not match its keys, so this one case
+        # genuinely needs a decision.
+        raise RuntimeError(
+            f"{cache_dir} holds a PARTIAL cache (no complete "
+            f"positions.bin/row_position_keys.npy/meta.json set): {_residue}.\n"
+            f"  Appending to it would misalign rows against keys. A previous "
+            f"build died here.\n"
+            f"  Finish it deliberately: --force --rebuild-features to start "
+            f"over (stored feature_vec on the position rows is REUSED, so this "
+            f"re-reads but does not re-featurize).")
     if args.force:
         for name in (
             "positions.bin",
@@ -168,6 +278,11 @@ def main() -> int:
     cur_feat = None
     reused = [0]
     computed = [0]
+    # A stored vector whose length is not FV_LEN falls through to a recompute.
+    # Silently. That is how a schema change turns into re-featurizing the whole
+    # corpus with nothing in the log saying so, so it is counted and it fails
+    # the build unless --rebuild-features says the recompute was the intent.
+    stale_fv = [0]
     backfill: list[tuple] = []
     cur_labels: list[tuple[str, float, int]] = []
     cur_n = 0
@@ -217,6 +332,8 @@ def main() -> int:
                 fv = arr.copy()
                 fv[0] = target
                 reused[0] += 1
+            else:
+                stale_fv[0] += 1
         if fv is None:
             fv = record_to_fv(rec, target)
             if fv is not None:
@@ -278,6 +395,28 @@ def main() -> int:
         if stored[0] < computed[0]:
             print("    WARNING: not every computed vector was stored -- the next "
                   "cycle will recompute the difference", flush=True)
+    # ---- fail loudly rather than re-featurize what is already featurized ----
+    # Recomputing a vector that is already on the row is pure waste, and it has
+    # cost this project entire evenings while looking like "training". The build
+    # refuses instead of paying it twice.
+    if stale_fv[0] and not args.rebuild_features:
+        raise SystemExit(
+            f"\n  REFUSING: {stale_fv[0]:,} positions carry a stored feature_vec "
+            f"whose length is not {FV_LEN}.\n\n"
+            f"  Those would be silently RE-FEATURIZED, which is the waste the "
+            f"feature_vec column exists to prevent.\n"
+            f"  Either the feature schema changed (then re-run with "
+            f"--rebuild-features, deliberately),\n"
+            f"  or something wrote a malformed vector (then fix the writer, do "
+            f"NOT rebuild).\n")
+    # Not a refusal: the FIRST build after the column was added legitimately
+    # reuses nothing and backfills everything. It is only wrong if it happens
+    # twice, which the stored-count above is what makes visible.
+    if reused[0] == 0 and computed[0] > 50_000:
+        print(f"    NOTE: zero vectors reused, {computed[0]:,} computed. Correct "
+              f"only for the FIRST build after feature_vec was added -- if the "
+              f"NEXT build also reuses zero, the writer is dropping them and "
+              f"every build is paying full featurization.", flush=True)
 
     # positions.bin was written incrementally above.
 
