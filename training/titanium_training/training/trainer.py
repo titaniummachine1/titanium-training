@@ -593,8 +593,36 @@ class CachedDataset(Dataset):
         self.cache_dir = Path(cache_dir)
         meta = json.loads((self.cache_dir / "meta.json").read_text(encoding="utf-8"))
         n_all = meta["n_total"]
+
+        # meta.json and positions.bin must agree before we memmap. A build that
+        # dies mid-write leaves every sidecar claiming the FULL row count while
+        # positions.bin holds only what got flushed -- exactly what happened to
+        # cache_clean_v1 on 2026-08-16, where make_fingerprint() raised after the
+        # arrays were written: meta said 1,740,442 rows, the file held 612,561,
+        # and the indices pointed at row 1,740,441.
+        #
+        # Without this check the memmap below fails as
+        # "OSError: [WinError 8] Not enough memory resources are available",
+        # which reads as "this box needs more RAM" and sends you tuning batch
+        # sizes for a corpus that does not exist. Say what is actually wrong.
+        bin_path = self.cache_dir / "positions.bin"
+        row_bytes = self.FV_LEN * 4
+        actual_rows, remainder = divmod(bin_path.stat().st_size, row_bytes)
+        if actual_rows != n_all or remainder:
+            raise RuntimeError(
+                f"cache {self.cache_dir} is INCOMPLETE and cannot be trained on.\n"
+                f"  meta.json n_total : {n_all:,} rows\n"
+                f"  positions.bin     : {actual_rows:,} rows"
+                + (f" (+{remainder} trailing bytes -- truncated mid-row)" if remainder else "")
+                + f"\n  A previous build died before finishing. This is not a memory "
+                f"problem and a bigger batch size will not help.\n"
+                f"  Rebuild it: build_cache_from_labels_db.py --force --rebuild-features\n"
+                f"  (stored feature_vec on the position rows is REUSED, so this "
+                f"re-reads the corpus but does NOT re-featurize it.)"
+            )
+
         self.data = np.memmap(
-            self.cache_dir / "positions.bin",
+            bin_path,
             dtype="float32",
             mode="r",
             shape=(n_all, self.FV_LEN),
