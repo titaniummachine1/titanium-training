@@ -35,7 +35,7 @@ ROUTE_NEAR_OPP  = "route_near_opp"
 ROUTE_CONTESTED = "route_contested"
 
 CACHE_DIR      = ROOT / "training" / "data" / "feature_cache"
-FROZEN_WEIGHTS = ROOT / "site" / "engine" / "src" / "titanium" / "net_weights_frozen.bin"
+FROZEN_WEIGHTS = ROOT / "site" / "engine" / "src" / "weights" / "net_weights_frozen.bin"
 OUT_DIR        = ROOT / "training" / "runs" / "v16_linear_only"
 SCALE          = 400.0
 
@@ -132,8 +132,10 @@ def main():
     model.freeze_hidden()
 
     from training.trainer import CachedDataset
-    train_ds = CachedDataset(CACHE_DIR, split="train")
-    val_ds   = CachedDataset(CACHE_DIR, split="val")
+    # phase_cap=False: the cap gated 0.4245 vs 0.475 uncapped, and the flywheel
+    # never enables it. Match the objective the real trainer uses.
+    train_ds = CachedDataset(CACHE_DIR, split="train", phase_cap=False)
+    val_ds   = CachedDataset(CACHE_DIR, split="val", phase_cap=False)
     # If position_usage retired all samples, fall back to raw index files
     if len(train_ds) == 0:
         print("position_usage retired all train samples; using train_indices.npy directly")

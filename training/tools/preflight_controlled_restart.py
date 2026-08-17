@@ -25,8 +25,8 @@ GOOD = _TRAINING / "data" / "teacher_dataset_good"
 LEGACY = _TRAINING / "data" / "teacher_dataset"
 QUARANTINE = _TRAINING / "data" / "quarantine"
 RUN_DIR = _TRAINING / "runs" / "value_oracle"
-ENGINE_WEIGHTS = _REPO / "engine" / "src" / "titanium" / "net_weights.bin"
-FROZEN = _REPO / "engine" / "src" / "titanium" / "net_weights_frozen.bin"
+ENGINE_WEIGHTS = _REPO / "engine" / "src" / "weights" / "net_weights.bin"
+FROZEN = _REPO / "engine" / "src" / "weights" / "net_weights_frozen.bin"
 BEST = RUN_DIR / "net_weights_best.bin"
 STATE = _TRAINING / "data" / "overnight_logs" / "continuous_pool_state.json"
 FV_LEN = 547
@@ -236,7 +236,9 @@ def run_preflight() -> dict:
         from titanium_training.training.trainer import CachedDataset, HalfPW, wdl_loss
 
         torch.set_num_threads(1)
-        ds = CachedDataset(CACHE_DIR, "train")
+        # phase_cap=False: preflight must exercise the SAME objective the
+        # flywheel trains with, and the loop never passes --phase-cap.
+        ds = CachedDataset(CACHE_DIR, "train", phase_cap=False)
         sample = ds[0]
         model = HalfPW(str(BEST if BEST.is_file() else ENGINE_WEIGHTS))
         opt = torch.optim.Adam(model.parameters(), lr=5e-4)
@@ -256,7 +258,7 @@ def run_preflight() -> dict:
         import torch
         from titanium_training.training.trainer import CachedDataset, HalfPW, wdl_loss
 
-        ds = CachedDataset(CACHE_DIR, "val")
+        ds = CachedDataset(CACHE_DIR, "val", phase_cap=False)
         assert len(ds) > 0
         model = HalfPW(str(BEST if BEST.is_file() else ENGINE_WEIGHTS))
         model.eval()

@@ -567,8 +567,8 @@ class CachedDataset(Dataset):
     """
     FV_LEN = 952
 
-    def __init__(self, cache_dir: Path, split: str, external_targets=None,
-                 exclude_solved: bool = False, phase_cap: bool = True):
+    def __init__(self, cache_dir: Path, split: str, *, phase_cap: bool,
+                 external_targets=None, exclude_solved: bool = False):
         # external_targets: row-aligned float32 array replacing the cache's own
         # fv[0] target. Used to retrain on champion evaluations without paying
         # for a 3h feature-cache rebuild; same convention (win probability in
@@ -578,6 +578,17 @@ class CachedDataset(Dataset):
         # Applied HERE rather than in the cache builder so the bound covers every
         # split identically, needs no 25-minute rebuild to change, and can be
         # switched off for an A/B without touching the corpus.
+        #
+        # `phase_cap` is REQUIRED and keyword-only, with no default, on purpose.
+        # It used to default to True here while the CLI defaulted it False, so a
+        # call site that simply omitted it silently trained/measured with the cap
+        # ON -- a setting that GATED WORSE (0.4245 vs 0.475 uncapped). Two live
+        # call sites did exactly that, which meant the preflight check meant to
+        # confirm pipeline health was evaluating a configuration the trainer
+        # never runs. No default can be correct here: whichever way it points,
+        # omitting it is a silent choice between a measured-better and a
+        # measured-worse objective. So there is no default and the caller must
+        # say. `tests/test_phase_cap_is_explicit.py` enforces it.
         self.phase_cap = phase_cap
         self.cache_dir = Path(cache_dir)
         meta = json.loads((self.cache_dir / "meta.json").read_text(encoding="utf-8"))
@@ -1109,6 +1120,22 @@ def main():
     recent_val_ds = None
     cache_dir_arg = getattr(args, "cache_dir", None)
     labels_db_arg = getattr(args, "labels_db", None)
+    # `if labels_db_arg:` below wins over `elif cache_dir_arg:`, so passing both
+    # SILENTLY ignores a prebuilt cache and takes the streaming path, which
+    # featurizes positions on the fly -- re-deriving vectors that already sit on
+    # the position rows. That is how a 92-second training run became a
+    # 45-minute one with nothing in the log admitting it. Refuse the ambiguity
+    # instead of picking the expensive branch quietly.
+    if cache_dir_arg and labels_db_arg:
+        print("ERROR: --cache-dir and --labels-db are mutually exclusive.\n"
+              "  --cache-dir reads prebuilt feature vectors (fast, computed once).\n"
+              "  --labels-db re-featurizes while training (slow, computed every run).\n"
+              "  Passing both would silently use --labels-db and throw the cache away.\n"
+              "  Pick one.")
+        sys.exit(1)
+    if cache_dir_arg:
+        print(f"Data path: PREBUILT CACHE {cache_dir_arg} "
+              f"(no featurization during training)", flush=True)
     streaming_ds = None
     stream_cohort_expected = None
     stream_cohort_by_id = None

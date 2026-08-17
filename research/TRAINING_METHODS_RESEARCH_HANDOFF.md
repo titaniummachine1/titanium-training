@@ -1,6 +1,23 @@
 # Research handoff — how the three reference projects train their nets
 
-**Opened:** 2026-08-17 · **Status:** OPEN · **Owner:** next session
+**Opened:** 2026-08-17 · **Status:** RESEARCH CLOSED 2026-08-17 — findings in
+`training_methods/`; what remains is implementation, in the order in Part 3.
+
+> **Read the findings before this plan.** `research/training_methods/` now holds
+> the source-backed results (`RESEARCH_FINDINGS_2026-08-17.md`,
+> `claustrophobia.md`, `stockfish_nnue.md`, `ka_sugiyama.md`). Where they
+> disagree with this document, **they win** — this is the plan, they are the
+> evidence. Two corrections are already folded in below (C2, C2b). Three
+> results that supersede parts of this plan:
+> - Claustrophobia's discount is confirmed as
+>   `target = winner_sign * gamma^(total_plies - 1 - sample_ply)`, gamma 0.99.
+> - Their target **histogram cannot be recovered** — the release ships
+>   `champion.pt` but no replay corpus, so question A2 below is unanswerable.
+>   Prove the formula, do not claim their distribution.
+> - The discount is **blocked on schema**: labels aggregate by `pos_key` and
+>   drop `(game_id, ply, terminal_length)`. Discount per game observation
+>   BEFORE aggregation; never derive the exponent from cache row order.
+
 **Question this exists to answer:** our net trains to better validation loss and
 better AUC on held-out positions, and then *loses* the strength gate. Three
 projects solved value-target design before us. What did they do that we don't?
@@ -256,13 +273,19 @@ whether outcome-only (`lambda=0`) was ever tested and rejected.
 
 ### C2 — WDL space and the loss function
 
+> **CORRECTED 2026-08-17.** An earlier draft of this section claimed we train
+> with MSE. **We do not.** `trainer.py:761` `wdl_loss` is
+> `binary_cross_entropy(sigmoid(eval_cp / scale), target)` — we are already in
+> WDL space with cross-entropy. Swapping the loss is NOT an available win, and
+> the "loss geometry" argument below does not apply to us. What remains open is
+> the *target construction* (C1) and the *ply-dependence* of the WDL model.
+
 Stockfish converts centipawn evals into win probability via a
-`NormalizeToPawnValue`-style sigmoid and trains with **cross-entropy in WDL
-space**, not MSE on raw eval. This changes where gradient mass lands: a sigmoid
-compresses the extremes, so a hard 1.0 target costs far less gradient than it
-does in a linear-scaled MSE. **We use MSE with `--scale 400`, and we measured
-that only 8.2% of outputs saturate and that raising the scale is strictly worse.**
-That is consistent with "the scale is not the bug, the *loss geometry* is."
+`NormalizeToPawnValue`-style sigmoid and trains with cross-entropy in WDL space.
+We match on that. The open question is whether their WDL model is
+**ply/material-dependent** — Stockfish's WDL model is a function of material and
+move number, which is directly analogous to our measured "side ahead on distance
+wins 80.4% with 18-21 walls, 96.0% with 0-2".
 
 **Verify:** the loss, the eval→WDL conversion, and whether the WDL model is
 ply-dependent (Stockfish's contempt/WDL model is a function of material and move
@@ -274,6 +297,31 @@ number — the ply-dependence is directly analogous to our measured
 > walls-in-hand** and it *failed* (0.4245, verified applied). Stockfish expresses
 > the same idea as a **smooth ply/material-dependent WDL model inside the loss**.
 > Same insight, different mechanism, and ours was the crude one.
+
+### C2b — OPEN DEFECT found while verifying C2 (2026-08-17)
+
+`CachedDataset.__init__` defaults `phase_cap: bool = True` (`trainer.py:571`)
+while the CLI defaults it **False** (`trainer.py:1010`). `flywheel_loop.py` never
+passes the flag, so **the real training path runs uncapped** — but two live call
+sites omit the kwarg and silently get the cap **on**:
+
+- `training/tools/preflight_controlled_restart.py:239` and `:259`
+- `training/train_linear_only.py:135` and `:136`
+
+The cap is a **measured-worse** setting (0.4245 vs 0.475 uncapped), so the
+preflight check that is meant to confirm pipeline health evaluates a
+configuration the trainer never uses. Inverse of the "no opt-in strength
+switches" rule: a known-bad behaviour you must remember to opt *out* of.
+
+**Rule 0 fix:** make `phase_cap` a REQUIRED argument with no default, so no call
+site can silently pick a polarity. Ship it with a test.
+
+Consequence for the experiment plan: any target-distribution statistic must
+state which path measured it. The 63.54%-extreme figure for
+`training/data/cache_clean_v1` is the raw distribution and **is** what the
+flywheel trains on; a "0.00% after cap" figure describes a path the flywheel
+does not run. Do not combine them, and do not design the gamma experiment
+against the capped number.
 
 ### C3 — Data filtering
 
