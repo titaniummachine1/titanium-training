@@ -177,8 +177,18 @@ class OpeningDag:
         # loaded writable -- a mmapped read-only array silently cannot be
         # incremented, which is how the first version of this lost every visit
         # count on an already-known line.
-        self._keys = np.load(self.path / "keys.npy", mmap_mode="r")
-        self._child = np.load(self.path / "child.npy", mmap_mode="r")
+        # NOT mmapped. A mapped file cannot be unlinked on Windows, and save()
+        # finishes with `rmtree(live_dir); tmp.rename(live_dir)`. Self-play keeps
+        # one OpeningDag per WORKER PROCESS, so eight workers held keys.npy and
+        # child.npy mapped and the parent's rmtree raised PermissionError every
+        # time -- the swap never happened, `opening_dag.tmp` was left behind, and
+        # every line the batch discovered was thrown away. Measured: the live DAG
+        # sat at 390,544 nodes for 14 hours while .tmp held 391,054, and
+        # `tree ply7=455` never moved across four cycles.
+        # These two arrays are ~4.7 MB together, so reading them into memory
+        # costs ~40 MB across 8 workers. That is the whole price of the fix.
+        self._keys = np.load(self.path / "keys.npy")
+        self._child = np.load(self.path / "child.npy")
         self._visits = np.load(self.path / "visits.npy")
         self._p0 = np.load(self.path / "p0.npy")
         self._p1 = np.load(self.path / "p1.npy")

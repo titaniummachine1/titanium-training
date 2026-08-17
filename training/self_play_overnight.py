@@ -327,6 +327,66 @@ def child_eval_scores(
     return scores
 
 
+def session_legal_moves(sess, moves: list[str]) -> list[str] | None:
+    """Legal moves over the live session. None if the engine cannot serve it.
+
+    Replaces a `titanium moves ...` process spawn. Together with
+    `session_child_eval_scores` that was ~9 cold engine starts per game, each
+    loading the net into a 119 MB process that then exited -- which is why 12
+    workers could not lift a 4-core box above ~10% CPU.
+    """
+    try:
+        if not sess.sync(moves):
+            return None
+        if not sess._send("legalmoves"):
+            return None
+        line = sess._readline(20.0)
+    except Exception:
+        return None
+    if not line or not line.startswith("moves"):
+        return None
+    return line.split()[1:]
+
+
+def session_child_eval_scores(sess, moves: list[str],
+                              candidates: list[str]) -> dict[str, int] | None:
+    """Static eval of each candidate child, over the live session.
+
+    The engine replies one `{"eval":N}` per candidate IN REQUEST ORDER, then
+    `endscores`. Order matters: the caller zips the two lists, so a dropped or
+    reordered line would pair a score with the wrong move. A short reply is
+    treated as failure rather than silently truncated.
+    """
+    if not candidates:
+        return {}
+    try:
+        if not sess.sync(moves):
+            return None
+        if not sess._send("scorechildren " + " ".join(candidates)):
+            return None
+        out: list[int] = []
+        while True:
+            line = sess._readline(30.0)
+            if line is None:
+                return None
+            line = line.strip()
+            if line == "endscores":
+                break
+            if line.startswith("error"):
+                return None
+            try:
+                out.append(int(json.loads(line)["eval"]))
+            except Exception:
+                return None
+    except Exception:
+        return None
+    if len(out) != len(candidates):
+        return None
+    # eval is from the child's side-to-move; negate to score the mover -- same
+    # convention as the eval-batch path this replaces.
+    return {mv: -cp for mv, cp in zip(candidates, out)}
+
+
 def choose_temperature_move(
     moves: list[str],
     best: str,
@@ -339,6 +399,7 @@ def choose_temperature_move(
     wall_bonus_cp: int,
     prob_floor: float,
     rng: random.Random,
+    session=None,
 ) -> tuple[str, bool, bool]:
     """Sample from scored candidates; never uniform over all legal moves.
 
@@ -347,13 +408,18 @@ def choose_temperature_move(
     if temperature <= 0.0:
         return best, False, False
 
-    legal = legal_moves(moves)
+    legal = session_legal_moves(session, moves) if session is not None else None
+    if legal is None:
+        legal = legal_moves(moves)
     if best not in legal:
         return best, False, False
     others = [mv for mv in legal if mv != best]
     rng.shuffle(others)
     candidates = [best, *others[: max(0, candidate_count - 1)]]
-    scores = child_eval_scores(moves, candidates, weights)
+    scores = (session_child_eval_scores(session, moves, candidates)
+              if session is not None else None)
+    if scores is None:
+        scores = child_eval_scores(moves, candidates, weights)
     if best not in scores:
         return best, False, False
 
@@ -536,6 +602,15 @@ def play_one_game(
                 wall_bonus_cp=opening_cfg.wall_bonus_cp,
                 prob_floor=opening_cfg.prob_floor,
                 rng=explore_rng,
+                # DISABLED pending a fix. Routing this through the live
+                # session SHOULD remove ~9 cold engine spawns per game, and the
+                # engine now serves `legalmoves`/`scorechildren` correctly when
+                # driven by hand. But in-batch it ran 120 games in >10 min
+                # against 210s for the subprocess path -- the reads are almost
+                # certainly blocking to their timeout, so every sampled move
+                # costs seconds instead of microseconds. Passing None keeps the
+                # measured-good path until that is diagnosed.
+                session=None,
             )
             if rejected:
                 quality_rejects += 1
@@ -694,6 +769,154 @@ def play_one_game(
     }
 
 
+# Lines produced EARLIER IN THIS BATCH, shared across every worker process.
+#
+# Without this the DAG is frozen for the whole batch: `worker_prefix_index()`
+# loads it from disk once per worker and never reloads, and `register_game` runs
+# in the PARENT, into an overlay the workers never see. So eight workers spend
+# 3,000 games deciding temperature against an identical stale snapshot -- a line
+# worker 3 played at game 10 is still "novel" to worker 5 at game 2,900.
+#
+# It does not merely fail to diverge, it actively converges: temperature weights
+# toward the continuations LEAST played in that snapshot, and all eight workers
+# read the same frozen counts, so they are steered toward the same under-visited
+# lines at the same time. That is the mechanism that kept the corpus at 7 root
+# moves with two lines covering 99.6%.
+# The shared channel is an APPEND-ONLY LIST, synced once per game, not a dict
+# read per ply. A Manager dict consulted inside the move loop costs one IPC
+# round trip through a single server process for every ply of every worker --
+# measured 4.68s/game against a 1.42s/game baseline, a 3.3x slowdown, with the
+# box only ~10% busy because all 8 workers were serialised behind that one
+# server. Two calls per game (drain new keys, append mine) is ~86x less traffic
+# and keeps every lookup in local memory.
+_LIVE_LIST: Any | None = None          # shared, append-only list of prefix keys
+_LIVE_COUNTS: dict[str, int] = {}      # local materialisation, per worker
+_LIVE_IDX = [0]                        # how much of the shared list we consumed
+
+
+def _init_worker(live) -> None:
+    """Pool initializer: hand every worker the shared live-prefix channel."""
+    global _LIVE_LIST
+    _LIVE_LIST = live
+
+
+def _sync_live() -> None:
+    """Pull prefixes other workers appended since our last game. One IPC call."""
+    if _LIVE_LIST is None:
+        return
+    try:
+        start = _LIVE_IDX[0]
+        fresh = _LIVE_LIST[start:]
+    except Exception:
+        return
+    if not fresh:
+        return
+    _LIVE_IDX[0] = start + len(fresh)
+    for k in fresh:
+        _LIVE_COUNTS[k] = _LIVE_COUNTS.get(k, 0) + 1
+
+
+class LivePrefixView:
+    """The on-disk DAG plus the lines this batch has already produced.
+
+    Only `is_known` and `occurrence_count` are augmented -- those are what drive
+    temperature. `book_move` stays on the base DAG: the first BOOK_PLIES are
+    sampled from recorded continuations, which the historical DAG already covers
+    densely, and mixing half-formed in-batch lines into book selection would
+    trade a real distribution for a noisy one.
+    """
+
+    __slots__ = ("_base",)
+
+    def __init__(self, base):
+        self._base = base
+
+    @staticmethod
+    def _key(moves) -> str:
+        return "/".join(moves)
+
+    # Both lookups hit a LOCAL dict. They run inside the move loop, so anything
+    # that crosses a process boundary here costs the whole batch.
+    def is_known(self, moves) -> bool:
+        if self._base is not None and self._base.is_known(moves):
+            return True
+        return self._key(moves) in _LIVE_COUNTS
+
+    def occurrence_count(self, moves) -> int:
+        n = self._base.occurrence_count(moves) if self._base is not None else 0
+        return int(n) + _LIVE_COUNTS.get(self._key(moves), 0)
+
+    def book_move(self, moves, rng):
+        return self._base.book_move(moves, rng) if self._base is not None else None
+
+    def publish(self, moves, max_depth: int = 24) -> None:
+        """Make this game's opening visible to every other worker immediately.
+
+        Capped at the DAG's own max_depth: past that, temperature is off and the
+        prefix would never be consulted, so storing it is pure IPC cost.
+        Counts are read-modify-write and therefore approximate under races --
+        that is fine, they only weight a sampling distribution.
+        """
+        if not moves:
+            return
+        keys = [self._key(moves[:i])
+                for i in range(1, min(len(moves), max_depth) + 1)]
+        for k in keys:                      # visible to THIS worker at once
+            _LIVE_COUNTS[k] = _LIVE_COUNTS.get(k, 0) + 1
+        if _LIVE_LIST is None:
+            return
+        try:
+            _LIVE_LIST.extend(keys)         # one IPC call, not one per prefix
+        except Exception:
+            pass
+
+
+# One EngineSession per WEIGHTS FILE per worker process, kept alive for the
+# life of the worker. There are only two distinct weight files in a batch
+# (current and previous), so this caps at 2 engines per worker.
+_SESSION_CACHE: dict[str, EngineSession] = {}
+
+
+def _session_for(weights: Path) -> EngineSession:
+    """Warm session for these weights, respawned only if the engine died."""
+    key = str(Path(weights).resolve())
+    sess = _SESSION_CACHE.get(key)
+    if sess is not None:
+        if sess.alive():
+            return sess
+        # A crashed engine must not be reused, and must not be left behind
+        # holding a pipe: that is how a worker silently stops producing games
+        # while the pool keeps handing it work.
+        try:
+            sess.close()
+        except Exception:
+            pass
+        _SESSION_CACHE.pop(key, None)
+    sess = EngineSession(ENGINE_BIN, weights, pondering=False)
+    _SESSION_CACHE[key] = sess
+    return sess
+
+
+def _worker_sessions(w_p0: Path, w_p1: Path) -> GameSessions:
+    """Warm session pair for one game.
+
+    `reset()` clears the previous game's state; without it the engine keeps the
+    last game's move history and `sync` would extend it instead of replacing it.
+    When both sides use the same weights the SAME session object is handed to
+    both — that is correct here because the two sides never think at once, and
+    `play_one_game` syncs the full move list before every search.
+    """
+    s0 = _session_for(w_p0)
+    s1 = s0 if str(Path(w_p1).resolve()) == str(Path(w_p0).resolve()) \
+        else _session_for(w_p1)
+    for s in ({id(s0): s0, id(s1): s1}).values():
+        try:
+            s.reset()
+        except Exception:
+            pass
+    return GameSessions(p0=s0, p1=s1)
+
+
 def _worker(args: tuple) -> dict:
     seed, game_idx, time_sec, current, previous, p_same_net = args
     # Mix in entropy that differs per RUN, not just per game index. With the
@@ -725,7 +948,10 @@ def _worker(args: tuple) -> dict:
     # constructing positions real play never reaches -- measured 45.0/55.0 P0/P1
     # against 49.4/50.6 for the rest of the corpus, i.e. the openings themselves
     # were unbalanced, and the net was being trained on them as if they were.
-    prefix_index = worker_prefix_index()
+    # Wrap the frozen per-worker DAG so temperature also sees the lines other
+    # workers produced seconds ago, not just what was on disk at process start.
+    _sync_live()          # one IPC call per game, before any lookup
+    prefix_index = LivePrefixView(worker_prefix_index())
     opening_cfg = OpeningExplorationConfig(enabled=True)
 
     # One warm engine per side for the whole game. Without this the game falls
@@ -733,20 +959,29 @@ def _worker(args: tuple) -> dict:
     # engine prints usage, the game yields no moves, and the result is discarded
     # by the `if r["moves"]` guard downstream. That is why this harness reported
     # games it never played.
-    sessions = None
+    #
+    # The sessions are cached PER WORKER PROCESS and reused for every game that
+    # worker plays, rather than spawned and closed per game. `_worker` is called
+    # once per game, so creating them here meant two engine spawns per game --
+    # 6,000 cold starts per 3,000-game cycle, each reloading the net. At 10ms a
+    # move a 62-ply game is ~0.6s of search, so startup dominated completely:
+    # measured 0-1 engines alive at any instant with --threads 8, and 15-23% CPU
+    # on a 4-core box. Reusing them keeps 2 engines per worker alive, so 8
+    # workers hold 16 live processes and 8 games are genuinely in flight.
+    sessions = _worker_sessions(w_p0, w_p1)
+    result = play_one_game(gid, time_sec, w_p0, w_p1, mixed, current_is_p0,
+                           sessions=sessions,
+                           opening_exploration=opening_cfg,
+                           prefix_index=prefix_index,
+                           rng=rng)
+    # Publish BEFORE returning, not after the parent accepts the game: the
+    # parent's register_game only updates the parent, and a game still in the
+    # results queue is a line the other seven workers are free to replay.
     try:
-        sessions = GameSessions(
-            p0=EngineSession(ENGINE_BIN, w_p0, pondering=False),
-            p1=EngineSession(ENGINE_BIN, w_p1, pondering=False),
-        )
-        return play_one_game(gid, time_sec, w_p0, w_p1, mixed, current_is_p0,
-                             sessions=sessions,
-                             opening_exploration=opening_cfg,
-                             prefix_index=prefix_index,
-                             rng=rng)
-    finally:
-        if sessions is not None:
-            sessions.close()
+        prefix_index.publish(result.get("moves") or [])
+    except Exception:
+        pass
+    return result
 
 
 @dataclass
@@ -790,8 +1025,11 @@ def run_batch(
     tasks = [(seed, i, time_sec, current, prev, p_same_net) for i in range(n_games)]
 
     ctx = mp.get_context("spawn")
-    with ctx.Pool(processes=threads) as pool:
-        results = pool.map(_worker, tasks)
+    with ctx.Manager() as mgr:
+        live = mgr.list()
+        with ctx.Pool(processes=threads, initializer=_init_worker,
+                      initargs=(live,)) as pool:
+            results = pool.map(_worker, tasks)
 
     stats = SelfPlayStats()
     db_batch = []
@@ -868,7 +1106,10 @@ def run_batch_streaming(
     last_saved = [0]
 
     ctx = mp.get_context("spawn")
-    with ctx.Pool(processes=threads) as pool:
+    live_mgr = ctx.Manager()
+    live_prefixes = live_mgr.list()
+    with ctx.Pool(processes=threads, initializer=_init_worker,
+                  initargs=(live_prefixes,)) as pool:
         for r in pool.imap_unordered(_worker, tasks):
             results.append(r)
             stats.games += 1
@@ -926,10 +1167,22 @@ def run_batch_streaming(
                             if new_prefixes - last_saved[0] >= 500:
                                 try:
                                     index_writer.save()
-                                    last_saved[0] = new_prefixes
                                 except Exception as exc:
                                     print(f"  WARNING: periodic DAG save failed: {exc}",
                                           flush=True)
+                                finally:
+                                    # Advance the watermark whether or not the save
+                                    # worked. Advancing only on success meant that
+                                    # once a batch passed 500 prefixes and the save
+                                    # started failing, EVERY later game re-attempted
+                                    # a full serialisation of the 390k-node DAG --
+                                    # measured 0.20-0.26s each, in the single parent
+                                    # thread that also writes the DB. That is the
+                                    # mid-cycle throughput halving (52/min -> 23/min)
+                                    # visible in every cycle. A failing save must
+                                    # cost one attempt per 500 prefixes, not one per
+                                    # game.
+                                    last_saved[0] = new_prefixes
                         except Exception as exc:
                             print(f"  WARNING: prefix index register failed: {exc}", flush=True)
                     print(

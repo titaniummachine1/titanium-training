@@ -50,12 +50,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
+from phase_calibration import cap_target_scalar, cap_targets, describe as describe_phase_cap
 from titanium_training.models.field_planes import (
-    CAT_RAW_ME,
-    CAT_RAW_OPP,
-    CAT_PROPAGATED_ME,
-    CAT_PROPAGATED_OPP,
-    CAT_PROPAGATED_COMBINED,
     CHOKE_P0,
     CHOKE_P1,
     CONTESTED,
@@ -69,13 +65,6 @@ from titanium_training.models.field_planes import (
     PATH_CROSS_P1,
     PAWN_FWD_P0,
     PAWN_FWD_P1,
-    ROUTE_CONTESTED,
-    ROUTE_ME,
-    ROUTE_NEAR_ME,
-    ROUTE_NEAR_OPP,
-    ROUTE_OPP,
-    compact_catv5_precise_vectors,
-    compact_route_vectors,
     rec_field,
 )
 from titanium_training.validation.engine_identity import assert_engine_ready
@@ -89,6 +78,37 @@ from titanium_training.validation.engine_identity import assert_engine_ready
 # -widened net (e.g. the net2net_widen.py Net2Net experiment) load and train
 # with zero source edits, matching the engine side.
 H_HEADER_LEN = 8
+# Walls-in-hand embedding: 11 x 11 ordered (walls_me, walls_opp) pairs. Must stay
+# in step with WH_PAIRS / wh_index in engine/src/titanium/eval/nnue.rs.
+WH_PAIRS = 121
+TLV_MAGIC = b"TNW1"
+
+# Must match QA / QB in engine/src/titanium/eval/nnue.rs. If these drift apart the
+# net trains against one grid and runs on another.
+QA = 1024.0
+QB = 4096.0
+
+
+class _FakeQuant(torch.autograd.Function):
+    """Round to the int16 grid forward; pass the gradient straight through.
+
+    Rounding has zero gradient almost everywhere, so a naive implementation would
+    stop training the moment it was switched on. The straight-through estimator
+    is the standard fix: the backward pass pretends the rounding was the identity.
+    """
+
+    @staticmethod
+    def forward(ctx, x, scale):
+        return torch.clamp(torch.round(x * scale), -32768, 32767) / scale
+
+    @staticmethod
+    def backward(ctx, g):
+        return g, None
+
+
+def fq(x, scale: float):
+    """Fake-quantize a weight tensor to the engine's fixed-point grid."""
+    return _FakeQuant.apply(x, scale)
 WSKIP_LEN = 20
 FIELD_SHAPE = (81,)
 
@@ -118,7 +138,7 @@ NET_BKT  = [(i // 9 // 3) * 3 + (i % 9) // 3 for i in range(81)]
 
 ROOT    = Path(__file__).resolve().parents[3]
 WEIGHTS = ROOT / "engine" / "src" / "weights" / "net_weights.bin"
-TRAINING_SCHEMA = "halfpw-sparse-route5-catv5-normalized5-ws20-v1"
+TRAINING_SCHEMA = "halfpw-wh121-ws20-v2"
 # Validation-metric identity: best_val is only comparable within matching semantics.
 LOSS_SEMANTICS_VERSION = "wdl-bce-sigmoid-scale400-v1"
 PHASE_CLASSIFIER_VERSION = "walls-remaining-opening8plus-endgame0-v1"
@@ -173,66 +193,107 @@ from titanium_training.store.lib import load_games_for_training, load_games_for_
 class HalfPW(nn.Module):
     """Differentiable HalfPW forward pass, initialised from net_weights.bin."""
 
-    def __init__(self, weights_path):
+    def __init__(self, weights_path, *, fresh_h: int | None = None):
         super().__init__()
-        raw = Path(weights_path).read_bytes()
-        (h,) = struct.unpack("<Q", raw[:H_HEADER_LEN])
-        data = raw[H_HEADER_LEN:]
+        if fresh_h is not None:
+            self._init_fresh(fresh_h)
+            return
+        # One reader for both blob formats -- legacy positional AND the section
+        # table this trainer writes. Reading the 8-byte legacy header directly
+        # decoded a TLV blob's magic as an absurd NET_H, so any widened net was
+        # unloadable here.
+        from titanium_training.models.halfpw import Net as _BlobNet
+
+        blob = _BlobNet.load(Path(weights_path))
+        h = blob.h
         w1c_shape = (9, 128, h)
         po_shape = (81, h)
         px_shape = (81, h)
-        cat_plane_count = 5
-        route_only_f64s = _payload_f64s(h) - cat_plane_count * math.prod(FIELD_SHAPE)
-        cat_v5_f64s = route_only_f64s + math.prod(FIELD_SHAPE)
-        cat_v5_witness_f64s = route_only_f64s + 3 * math.prod(FIELD_SHAPE)
-        full_f64s = _payload_f64s(h)
-        input_f64s = len(data) // 8
-        assert input_f64s in (route_only_f64s, cat_v5_f64s, cat_v5_witness_f64s, full_f64s), (
-            f"net_weights.bin size {len(data)} for declared NET_H={h}; expected legacy or normalized CATv5 precise shape"
-        )
-        vals  = list(struct.unpack(f"<{len(data) // 8}d", data))
-        o = 0
-        def take(n):
-            nonlocal o; s = vals[o:o+n]; o += n; return s
+
+        def _p(vals, shape=None):
+            t = torch.tensor(list(vals), dtype=torch.float32)
+            return nn.Parameter(t.view(*shape) if shape else t)
 
         self.h = h
-        self.ws  = nn.Parameter(torch.tensor(take(WSKIP_LEN), dtype=torch.float32))
-        self.b1  = nn.Parameter(torch.tensor(take(h),     dtype=torch.float32))
-        self.w2  = nn.Parameter(torch.tensor(take(h),     dtype=torch.float32))
-        self.w1c = nn.Parameter(torch.tensor(take(math.prod(w1c_shape)), dtype=torch.float32).view(*w1c_shape))
-        self.po  = nn.Parameter(torch.tensor(take(math.prod(po_shape)),  dtype=torch.float32).view(*po_shape))
-        self.px  = nn.Parameter(torch.tensor(take(math.prod(px_shape)),  dtype=torch.float32).view(*px_shape))
-        self.route_me = nn.Parameter(torch.tensor(take(math.prod(FIELD_SHAPE)), dtype=torch.float32).view(*FIELD_SHAPE))
-        self.route_opp = nn.Parameter(torch.tensor(take(math.prod(FIELD_SHAPE)), dtype=torch.float32).view(*FIELD_SHAPE))
-        self.route_near_me = nn.Parameter(torch.tensor(take(math.prod(FIELD_SHAPE)), dtype=torch.float32).view(*FIELD_SHAPE))
-        self.route_near_opp = nn.Parameter(torch.tensor(take(math.prod(FIELD_SHAPE)), dtype=torch.float32).view(*FIELD_SHAPE))
-        self.route_contested = nn.Parameter(torch.tensor(take(math.prod(FIELD_SHAPE)), dtype=torch.float32).view(*FIELD_SHAPE))
-        legacy_me = legacy_opp = None
-        legacy_heat = None
-        if input_f64s == cat_v5_f64s:
-            legacy_heat = take(81)
-        elif input_f64s == cat_v5_witness_f64s:
-            legacy_me, legacy_opp, legacy_heat = take(81), take(81), take(81)
-        zeros = lambda: torch.zeros(FIELD_SHAPE, dtype=torch.float32)
-        if input_f64s == full_f64s:
-            self.cat_raw_me = nn.Parameter(torch.tensor(take(81), dtype=torch.float32))
-            self.cat_raw_opp = nn.Parameter(torch.tensor(take(81), dtype=torch.float32))
-            self.cat_propagated_me = nn.Parameter(torch.tensor(take(81), dtype=torch.float32))
-            self.cat_propagated_opp = nn.Parameter(torch.tensor(take(81), dtype=torch.float32))
-            self.cat_propagated_combined = nn.Parameter(torch.tensor(take(81), dtype=torch.float32))
-        else:
-            self.cat_raw_me = nn.Parameter(
-                torch.tensor(legacy_me, dtype=torch.float32) * 4.0 if legacy_me is not None else zeros()
-            )
-            self.cat_raw_opp = nn.Parameter(
-                torch.tensor(legacy_opp, dtype=torch.float32) * 4.0 if legacy_opp is not None else zeros()
-            )
-            self.cat_propagated_me = nn.Parameter(zeros())
-            self.cat_propagated_opp = nn.Parameter(zeros())
-            self.cat_propagated_combined = nn.Parameter(
-                torch.tensor(legacy_heat, dtype=torch.float32) * (400.0 / 256.0)
-                if legacy_heat is not None else zeros()
-            )
+        self.ws = _p(blob.ws)
+        self.b1 = _p(blob.b1)
+        self.w2 = _p(blob.w2)
+        self.w1c = _p(blob.w1c, w1c_shape)
+        self.po = _p(blob.po, po_shape)
+        self.px = _p(blob.px, px_shape)
+        # The route and CAT tails still sit in a legacy blob here, but the
+        # engine stopped reading both (v19.4.9, v19.5.1) so they are not taken.
+        # `take` is sequential and nothing follows them, so skipping is enough.
+        #
+        # Walls-in-hand starts at ZERO on purpose: the engine treats an absent
+        # WH__ section as zero-filled, so a fresh run begins from exactly the
+        # eval that ships today and learns away from it, rather than starting
+        # from a perturbed net whose first epochs are spent recovering.
+        #
+        # Row 0 -- hands (0,0) -- never receives a gradient when --exclude-solved
+        # is on, because `_drop_solved` removes exactly that pair. That is
+        # correct rather than a gap: those positions are resolved exactly by
+        # `cert_win` without consulting the net, so the row is unreachable at
+        # inference for the same reason it is untrained. It stays zero, which is
+        # what the engine would use anyway. Exactly one of the 121 rows is
+        # affected; (0,k) and (k,0) for k>0 all still train.
+        self.wh = _p(blob.wh, (WH_PAIRS, h))  # zeros when the blob has no WH__ section
+        # Off unless --qat; the accessors below are then the identity, so the
+        # non-QAT path is untouched.
+        self.qat = False
+
+    def _init_fresh(self, h: int) -> None:
+        """Random init, no v13 inheritance.
+
+        Scale: the hidden pre-activation is a sum of one `b1`, one `po`, one
+        `px`, one `wh` row and up to ~40 active `w1c` rows. Drawing from
+        U(-s, s) with s = 1/sqrt(fan) keeps that sum inside the clipped ReLU's
+        [0,1] window at init -- units that start saturated have zero gradient
+        through the clamp and never train.
+        """
+        import math as _m
+
+        self.h = h
+        fan = 44.0  # ~40 wall rows + b1 + po + px + wh
+        s = 1.0 / _m.sqrt(fan)
+
+        def u(*shape):
+            return nn.Parameter(torch.empty(*shape).uniform_(-s, s))
+
+        # ws is the hand-crafted scalar skip, not part of the hidden layer; it
+        # is width-independent and starting it at zero lets the net learn those
+        # terms rather than fight a random prior on them.
+        self.ws = nn.Parameter(torch.zeros(WSKIP_LEN))
+        # Positive bias so the clipped ReLU starts mid-range, not clamped off.
+        self.b1 = nn.Parameter(torch.full((h,), 0.5))
+        self.w2 = u(h)
+        self.w1c = u(9, 128, h)
+        self.po = u(81, h)
+        self.px = u(81, h)
+        self.wh = nn.Parameter(torch.zeros(WH_PAIRS, h))
+        self.qat = False
+        print(f"FRESH INIT: NET_H={h}, no seed weights "
+              f"({sum(p.numel() for p in self.parameters()):,} params)")
+
+    # Weight accessors. Every read of a quantised weight in the forward passes
+    # goes through these so QAT is a single switch rather than a rewrite.
+    def _b1(self):
+        return fq(self.b1, QA) if self.qat else self.b1
+
+    def _w2(self):
+        return fq(self.w2, QB) if self.qat else self.w2
+
+    def _w1c(self):
+        return fq(self.w1c, QA) if self.qat else self.w1c
+
+    def _po(self):
+        return fq(self.po, QA) if self.qat else self.po
+
+    def _px(self):
+        return fq(self.px, QA) if self.qat else self.px
+
+    def _wh(self):
+        return fq(self.wh, QA) if self.qat else self.wh
 
     def hidden_features(self, b):
         """Frozen leaf representation before value projection; useful for sidecar heads."""
@@ -241,9 +302,10 @@ class HalfPW(nn.Module):
         pawn_me    = b["pawn_me"]
         pawn_opp   = b["pawn_opp"]
 
-        w1c_sel = self.w1c[bucket]
+        w1c_sel = self._w1c()[bucket]
         acc     = (w1c_sel * wall_mask.unsqueeze(-1)).sum(dim=1)
-        hid     = self.b1 + acc + self.po[pawn_me] + self.px[pawn_opp]
+        hid     = (self._b1() + acc + self._po()[pawn_me] + self._px()[pawn_opp]
+                   + self._wh()[b["wh_idx"]])
         return hid.clamp(0.0, 1.0)
 
     def forward_trace(self, b):
@@ -281,33 +343,19 @@ class HalfPW(nn.Module):
         out = out + ws[13] * pd * w_opp_raw / 10.0
         scalar_out = out
 
-        route_out = (
-            (b[ROUTE_ME] * self.route_me).sum(dim=1)
-            + (b[ROUTE_OPP] * self.route_opp).sum(dim=1)
-            + (b[ROUTE_NEAR_ME] * self.route_near_me).sum(dim=1)
-            + (b[ROUTE_NEAR_OPP] * self.route_near_opp).sum(dim=1)
-            + (b[ROUTE_CONTESTED] * self.route_contested).sum(dim=1)
-        )
-        # See forward() -- no cat_active gate; would permanently block gradient.
-        cat_out = (
-            (b[CAT_RAW_ME] * self.cat_raw_me).sum(dim=1)
-            + (b[CAT_RAW_OPP] * self.cat_raw_opp).sum(dim=1)
-            + (b[CAT_PROPAGATED_ME] * self.cat_propagated_me).sum(dim=1)
-            + (b[CAT_PROPAGATED_OPP] * self.cat_propagated_opp).sum(dim=1)
-            + (b[CAT_PROPAGATED_COMBINED] * self.cat_propagated_combined).sum(dim=1)
-        )
         width_contrib = ws[15] * width_opp
 
         bucket = b["bucket"]
         wall_mask = b["wall_mask"].float()
         pawn_me = b["pawn_me"]
         pawn_opp = b["pawn_opp"]
-        w1c_sel = self.w1c[bucket]
+        w1c_sel = self._w1c()[bucket]
         acc = (w1c_sel * wall_mask.unsqueeze(-1)).sum(dim=1)
-        hid = self.b1.unsqueeze(0) + acc + self.po[pawn_me] + self.px[pawn_opp]
+        hid = (self._b1().unsqueeze(0) + acc + self._po()[pawn_me] + self._px()[pawn_opp]
+               + self._wh()[b["wh_idx"]])
         hidden_clip = hid.clamp(0.0, 1.0)
-        neural_out = (self.w2.unsqueeze(0) * hidden_clip * 200.0).sum(dim=-1)
-        final_cp = (scalar_out + route_out + cat_out + width_contrib + neural_out)
+        neural_out = (self._w2().unsqueeze(0) * hidden_clip * 200.0).sum(dim=-1)
+        final_cp = scalar_out + width_contrib + neural_out
         traces: list[EvalTrace] = []
         batch = int(d_me_raw.shape[0])
         for i in range(batch):
@@ -323,9 +371,7 @@ class HalfPW(nn.Module):
                         "width_opp": float(width_opp[i]),
                     },
                     scalar_out=float(scalar_out[i].detach()),
-        route_out=float(route_out[i].detach()),
-        cat_out=float(cat_out[i].detach()),
-        width_contrib=float(width_contrib[i].detach()),
+                    width_contrib=float(width_contrib[i].detach()),
                     wall_acc=acc[i].detach().cpu().tolist(),
                     hidden_pre=hid[i].detach().cpu().tolist(),
                     hidden_clip=hidden_clip[i].detach().cpu().tolist(),
@@ -370,11 +416,6 @@ class HalfPW(nn.Module):
         out = out + ws[12] * torch.minimum(w_opp_raw, three) * (d_me_raw <= 4.0).float()
         out = out + ws[13] * pd * w_opp_raw / 10.0
         out = out + ws[15] * b["width_opp"].float()
-        out = out + (b[ROUTE_ME] * self.route_me).sum(dim=1)
-        out = out + (b[ROUTE_OPP] * self.route_opp).sum(dim=1)
-        out = out + (b[ROUTE_NEAR_ME] * self.route_near_me).sum(dim=1)
-        out = out + (b[ROUTE_NEAR_OPP] * self.route_near_opp).sum(dim=1)
-        out = out + (b[ROUTE_CONTESTED] * self.route_contested).sum(dim=1)
         # No cat_active gate here: gating on the *current* weight value means a
         # zero-initialized cat_heat can never receive gradient (it's excluded
         # from the graph before it ever gets a chance to move) -- a
@@ -382,40 +423,63 @@ class HalfPW(nn.Module):
         # across the whole checkpoint chain. Multiply-by-zero is identical to
         # the gated version when the weight really is zero, so this changes
         # nothing for an untrained net and unblocks training going forward.
-        out = out + (b[CAT_RAW_ME] * self.cat_raw_me).sum(dim=1)
-        out = out + (b[CAT_RAW_OPP] * self.cat_raw_opp).sum(dim=1)
-        out = out + (b[CAT_PROPAGATED_ME] * self.cat_propagated_me).sum(dim=1)
-        out = out + (b[CAT_PROPAGATED_OPP] * self.cat_propagated_opp).sum(dim=1)
-        out = out + (b[CAT_PROPAGATED_COMBINED] * self.cat_propagated_combined).sum(dim=1)
 
         bucket = b["bucket"]
         wall_mask = b["wall_mask"].float()
         pawn_me = b["pawn_me"]
         pawn_opp = b["pawn_opp"]
-        w1c_sel = self.w1c[bucket]
+        w1c_sel = self._w1c()[bucket]
         acc = (w1c_sel * wall_mask.unsqueeze(-1)).sum(dim=1)
-        hid = self.b1 + acc + self.po[pawn_me] + self.px[pawn_opp]
+        hid = (self._b1() + acc + self._po()[pawn_me] + self._px()[pawn_opp]
+               + self._wh()[b["wh_idx"]])
         hid_act = hid.clamp(0.0, 1.0)
-        out = out + (self.w2 * hid_act * 200.0).sum(dim=-1)
+        out = out + (self._w2() * hid_act * 200.0).sum(dim=-1)
         return out
 
     def save_weights(self, path):
-        """Serialize back to the engine's little-endian format: an 8-byte
-        NET_H header (matching engine/src/titanium/net.rs) followed by the
-        f64 payload."""
+        """Serialize in the engine's section-table format (`load_net_tlv`).
+
+        Layout, little-endian, mirroring engine/src/titanium/eval/nnue.rs:
+
+            0..4    u32   NET_H
+            4..8    magic b"TNW1"
+            8..12   u32   section count
+            12..    directory of {u32 tag, u64 byte_len}; payloads follow in order
+
+        Positional blobs are still readable by the engine, but only the section
+        table can carry WH__ -- the old format has nowhere to put it, which is
+        the whole reason a walls-in-hand net could not ship before.
+
+        DIST is deliberately not emitted: no shipped blob carries it, and an
+        absent section zero-fills to inert, so omitting it preserves today's
+        behaviour rather than inventing an untrained input.
+        """
+        sections = []
+
+        def add(tag, t):
+            vals = t.detach().cpu().double().flatten().tolist()
+            sections.append((tag, struct.pack(f"<{len(vals)}d", *vals)))
+
+        add(b"WSKP", self.ws)
+        add(b"B1__", self.b1)
+        add(b"W2__", self.w2)
+        add(b"W1C_", self.w1c)
+        add(b"PO__", self.po)
+        add(b"PX__", self.px)
+        add(b"WH__", self.wh)
+
         with open(path, "wb") as f:
-            f.write(struct.pack("<Q", self.h))
-            def w(t):
-                vals = t.detach().cpu().double().flatten().tolist()
-                f.write(struct.pack(f"<{len(vals)}d", *vals))
-            w(self.ws);   w(self.b1);  w(self.w2)
-            w(self.w1c);  w(self.po);  w(self.px)
-            w(self.route_me); w(self.route_opp)
-            w(self.route_near_me); w(self.route_near_opp); w(self.route_contested)
-            w(self.cat_raw_me); w(self.cat_raw_opp)
-            w(self.cat_propagated_me); w(self.cat_propagated_opp)
-            w(self.cat_propagated_combined)
-        print(f"  weights saved -> {path}")
+            f.write(struct.pack("<I", self.h))
+            f.write(TLV_MAGIC)
+            f.write(struct.pack("<I", len(sections)))
+            for tag, payload in sections:
+                f.write(tag)
+                f.write(struct.pack("<Q", len(payload)))
+            for _, payload in sections:
+                f.write(payload)
+        total = sum(len(p) for _, p in sections)
+        print(f"  weights saved -> {path} "
+              f"(TLV, {len(sections)} sections, {total:,} payload bytes)")
 
 
 # ── dataset ───────────────────────────────────────────────────────────────────
@@ -452,9 +516,6 @@ class QuoridorDataset(Dataset):
         cat_best_me_norm = 0.0
         cat_best_opp_norm = 0.0
 
-        route_me, route_opp, route_near_me, route_near_opp, route_contested = compact_route_vectors(r, NET_MIRC)
-        cat_raw_me, cat_raw_opp, cat_prop_me, cat_prop_opp, cat_combined = compact_catv5_precise_vectors(r, NET_MIRC)
-
         # Wall accumulator inputs (mirror when me=1 to share weights)
         hw = r["hw"];  vw = r["vw"]
         if me == 0:
@@ -486,16 +547,7 @@ class QuoridorDataset(Dataset):
             "legal_cross_opp_norm":torch.tensor(legal_cross_opp_norm, dtype=torch.float32),
             "cat_best_me_norm":    torch.tensor(cat_best_me_norm,     dtype=torch.float32),
             "cat_best_opp_norm":   torch.tensor(cat_best_opp_norm,    dtype=torch.float32),
-            ROUTE_ME: torch.tensor(route_me, dtype=torch.float32),
-            ROUTE_OPP: torch.tensor(route_opp, dtype=torch.float32),
-            ROUTE_NEAR_ME: torch.tensor(route_near_me, dtype=torch.float32),
-            ROUTE_NEAR_OPP: torch.tensor(route_near_opp, dtype=torch.float32),
-            ROUTE_CONTESTED: torch.tensor(route_contested, dtype=torch.float32),
-            CAT_RAW_ME: torch.tensor(cat_raw_me, dtype=torch.float32),
-            CAT_RAW_OPP: torch.tensor(cat_raw_opp, dtype=torch.float32),
-            CAT_PROPAGATED_ME: torch.tensor(cat_prop_me, dtype=torch.float32),
-            CAT_PROPAGATED_OPP: torch.tensor(cat_prop_opp, dtype=torch.float32),
-            CAT_PROPAGATED_COMBINED: torch.tensor(cat_combined, dtype=torch.float32),
+            "wh_idx":    torch.tensor(wh_index(w_me, w_opp), dtype=torch.long),
             "bucket":    torch.tensor(bucket,      dtype=torch.long),
             "wall_mask": torch.tensor(wall_mask,   dtype=torch.float32),
             "pawn_me":   torch.tensor(pawn_me_idx, dtype=torch.long),
@@ -515,12 +567,18 @@ class CachedDataset(Dataset):
     """
     FV_LEN = 952
 
-    def __init__(self, cache_dir: Path, split: str, external_targets=None):
+    def __init__(self, cache_dir: Path, split: str, external_targets=None,
+                 exclude_solved: bool = False, phase_cap: bool = True):
         # external_targets: row-aligned float32 array replacing the cache's own
         # fv[0] target. Used to retrain on champion evaluations without paying
         # for a 3h feature-cache rebuild; same convention (win probability in
         # [0,1], side-to-move relative).
         self.external_targets = external_targets
+        self.exclude_solved = exclude_solved
+        # Applied HERE rather than in the cache builder so the bound covers every
+        # split identically, needs no 25-minute rebuild to change, and can be
+        # switched off for an A/B without touching the corpus.
+        self.phase_cap = phase_cap
         self.cache_dir = Path(cache_dir)
         meta = json.loads((self.cache_dir / "meta.json").read_text(encoding="utf-8"))
         n_all = meta["n_total"]
@@ -533,6 +591,28 @@ class CachedDataset(Dataset):
         self.refresh_indices(split)
         self._epoch_indices = None
 
+    def _drop_solved(self, idx: np.ndarray) -> np.ndarray:
+        """Drop positions the engine already resolves exactly without the net.
+
+        `cert_win` short-circuits when both hands are empty: a wall-free race is a
+        pure pawn race, always decisive, and `hands_empty_race_stm_wins` returns
+        the exact verdict — the NNUE eval is never consulted for those nodes. On
+        this corpus that is 21.79% of both splits, so training on them spends a
+        fifth of an 85k-parameter net's capacity on positions search never asks
+        it about.
+
+        Filtering by the packed state (bytes 3/4 = walls in hand) rather than by
+        running the certificate: same set, no engine call.
+        """
+        packed = np.fromfile(self.cache_dir / "row_packed_states.bin",
+                             dtype=np.uint8).reshape(-1, 24)
+        solved = (packed[:, 3] == 0) & (packed[:, 4] == 0)
+        keep = idx[~solved[idx]]
+        print(f"  exclude-solved: {len(idx):,} -> {len(keep):,} rows "
+              f"({100*(1-len(keep)/max(1,len(idx))):.2f}% dropped as hands-empty races)",
+              flush=True)
+        return keep
+
     def refresh_indices(self, split: str | None = None) -> None:
         if split is None:
             split = getattr(self, "_split", "train")
@@ -542,6 +622,8 @@ class CachedDataset(Dataset):
             p = self.cache_dir / "recent_val_indices.npy"
             if p.is_file():
                 self.indices = np.load(p)
+                if self.exclude_solved:
+                    self.indices = self._drop_solved(self.indices)
                 return
         try:
             from position_usage import active_indices
@@ -549,6 +631,8 @@ class CachedDataset(Dataset):
             self.indices = active_indices(self.cache_dir, split)
         except Exception:
             self.indices = np.load(self.cache_dir / f"{split}_indices.npy")
+        if self.exclude_solved:
+            self.indices = self._drop_solved(self.indices)
 
     def set_epoch_indices(self, indices: np.ndarray) -> None:
         self._epoch_indices = np.asarray(indices, dtype=np.int32)
@@ -568,6 +652,8 @@ class CachedDataset(Dataset):
         row = int(self.active_row_indices()[i])
         fv = np.array(self.data[row])  # copy from memmap
         tgt = float(fv[0]) if self.external_targets is None else float(self.external_targets[row])
+        if self.phase_cap:
+            tgt = cap_target_scalar(tgt, fv[3], fv[4])
         return {
             "target":               torch.tensor(tgt,            dtype=torch.float32),
             "d_me":                 torch.tensor(float(fv[1]),   dtype=torch.float32),
@@ -581,20 +667,93 @@ class CachedDataset(Dataset):
             "cat_best_me_norm":     torch.tensor(float(fv[9]),   dtype=torch.float32),
             "cat_best_opp_norm":    torch.tensor(float(fv[10]),  dtype=torch.float32),
             "wall_mask":            torch.from_numpy(fv[11:139].copy()),
-            ROUTE_ME:               torch.from_numpy(fv[139:220].copy()),
-            ROUTE_OPP:              torch.from_numpy(fv[220:301].copy()),
-            ROUTE_NEAR_ME:          torch.from_numpy(fv[301:382].copy()),
-            ROUTE_NEAR_OPP:         torch.from_numpy(fv[382:463].copy()),
-            ROUTE_CONTESTED:        torch.from_numpy(fv[463:544].copy()),
-            CAT_RAW_ME:              torch.from_numpy(fv[544:625].copy()),
-            CAT_RAW_OPP:             torch.from_numpy(fv[625:706].copy()),
-            CAT_PROPAGATED_ME:       torch.from_numpy(fv[706:787].copy()),
-            CAT_PROPAGATED_OPP:      torch.from_numpy(fv[787:868].copy()),
-            CAT_PROPAGATED_COMBINED: torch.from_numpy(fv[868:949].copy()),
+            "wh_idx":               torch.tensor(wh_index(fv[3], fv[4]), dtype=torch.long),
             "bucket":               torch.tensor(int(fv[949]),   dtype=torch.long),
             "pawn_me":              torch.tensor(int(fv[950]),   dtype=torch.long),
             "pawn_opp":             torch.tensor(int(fv[951]),   dtype=torch.long),
         }
+
+    def __getitems__(self, idxs):
+        """Batched fetch: build ~23 tensors per BATCH instead of per SAMPLE.
+
+        `__getitem__` above allocates ~23 torch tensors for every position, and
+        `default_collate` then re-stacks them -- ~31M allocations per epoch at
+        1.34M rows. Measured on this box: the per-sample path caps the data
+        pipeline at 4,087 pos/s while a batched numpy gather of the same rows
+        runs at 151,448 pos/s (37x), and full training ran at 3,074 pos/s -- so
+        ~75% of wall-clock was Python object churn rather than learning.
+
+        PyTorch's map-style fetcher calls this with the WHOLE batch index list
+        when it exists, so the sampler, the shuffle RNG and the batch
+        composition are untouched -- only the fetch changes. It returns the
+        already-collated batch wrapped in a one-element list, which
+        `_unwrap_batched` (the collate_fn) unwraps; that is what skips
+        `default_collate` entirely.
+
+        Every dtype below mirrors `__getitem__` exactly: float32 for the feature
+        slices, int64 for bucket/pawn indices (`.astype(np.int64)` truncates
+        like `int(...)` did).
+        """
+        rows = np.asarray(self.active_row_indices())[np.asarray(idxs, dtype=np.int64)]
+        fv = np.asarray(self.data[rows])                      # one gather, (B, FV_LEN)
+        if self.external_targets is None:
+            tgt = fv[:, 0].astype(np.float32, copy=True)
+        else:
+            tgt = np.asarray(self.external_targets)[rows].astype(np.float32, copy=True)
+        if self.phase_cap:
+            tgt = cap_targets(tgt, fv[:, 3], fv[:, 4])
+
+        def col(i):
+            return torch.from_numpy(fv[:, i].astype(np.float32, copy=True))
+
+        def span(a, b):
+            return torch.from_numpy(fv[:, a:b].astype(np.float32, copy=True))
+
+        def idx_col(i):
+            return torch.from_numpy(fv[:, i].astype(np.int64))
+
+        return [{
+            "target":               torch.from_numpy(tgt),
+            "d_me":                 col(1),
+            "d_opp":                col(2),
+            "w_me":                 col(3),
+            "w_opp":                col(4),
+            "legal_wall_norm":      col(5),
+            "width_opp":            col(6),
+            "legal_cross_me_norm":  col(7),
+            "legal_cross_opp_norm": col(8),
+            "cat_best_me_norm":     col(9),
+            "cat_best_opp_norm":    col(10),
+            "wall_mask":            span(11, 139),
+            "wh_idx":               wh_index_batch(fv[:, 3], fv[:, 4]),
+            "bucket":               idx_col(949),
+            "pawn_me":              idx_col(950),
+            "pawn_opp":             idx_col(951),
+        }]
+
+
+def wh_index(walls_me, walls_opp) -> int:
+    """Row of an ordered hand pair in the walls-in-hand embedding.
+
+    Mirrors `wh_index` in engine/src/titanium/eval/nnue.rs, including the clamp:
+    the mover's own hand is the major term so (10,0) and (0,10) are different
+    rows, which is the entire reason the input exists.
+    """
+    me = min(max(int(walls_me), 0), 10)
+    opp = min(max(int(walls_opp), 0), 10)
+    return me * 11 + opp
+
+
+def wh_index_batch(walls_me, walls_opp):
+    """Vectorised `wh_index` for the batched fetch path."""
+    me = np.clip(walls_me.astype(np.int64), 0, 10)
+    opp = np.clip(walls_opp.astype(np.int64), 0, 10)
+    return torch.from_numpy(me * 11 + opp)
+
+
+def _unwrap_batched(items):
+    """collate_fn for CachedDataset: `__getitems__` already returned one batch."""
+    return items[0]
 
 
 # ── training loop ─────────────────────────────────────────────────────────────
@@ -619,6 +778,18 @@ class OptimizerGroup:
 
     def __init__(self, optimizers: list):
         self.optimizers = optimizers
+
+    @property
+    def param_groups(self):
+        """Flattened view over every sub-optimizer's groups.
+
+        Part of the single-optimizer interface this class exists to present, and
+        it was missing -- the LR scheduler and the `lr` readback in the epoch log
+        both reach for it, so without this the muon path crashes while the plain
+        Adam/AdamW paths work. Mutating an entry (e.g. setting ["lr"]) writes
+        through to the real sub-optimizer group, which is what a scheduler needs.
+        """
+        return [g for o in self.optimizers for g in o.param_groups]
 
     def step(self):
         for o in self.optimizers:
@@ -721,6 +892,7 @@ def load_checkpoint(path, model, optimizer, *, weights_path=WEIGHTS):
         print(f"WARN: checkpoint incompatible ({e}); re-init from net_weights.bin")
         device = next(model.parameters()).device
         fresh = HalfPW(weights_path).to(device)
+        fresh.qat = getattr(model, "qat", False)
         model.load_state_dict(fresh.state_dict())
         lr = optimizer.param_groups[0]["lr"]
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
@@ -801,12 +973,50 @@ def main():
                     help="Cap teacher-dataset samples when --data is a dataset directory")
     ap.add_argument("--seed",             type=int, default=0,
                     help="Shuffle seed for teacher-dataset sampling")
+    ap.add_argument("--fresh-h", type=int, default=None,
+                    help="Train from RANDOM init at this width instead of seeding "
+                         "from --weights. Seeding inherits the v13 optimum, which is "
+                         "the thing a retrain is usually trying to escape.")
+    ap.add_argument("--qat", action="store_true",
+                    help="Quantization-aware training: forward pass sees int16-rounded "
+                         "weights (QA/QB, matching the engine), gradients flow to the "
+                         "f64 masters. Required for the int16 hot path to be lossless; "
+                         "cannot be added partway through a run.")
     ap.add_argument("--coverage-min",     type=float, default=None,
                     help="Minimum featurization coverage ratio for teacher dataset")
     ap.add_argument("--min-val",          type=int, default=0,
                     help="Minimum validation samples (teacher dataset)")
     ap.add_argument("--min-train",        type=int, default=1,
                     help="Minimum training samples")
+    ap.add_argument("--schedule", choices=["flat", "cosine"], default="flat",
+                    help="LR schedule. 'flat' = previous behaviour (no scheduler "
+                         "existed before this flag).")
+    ap.add_argument("--schedule-epochs", type=int, default=0,
+                    help="Cosine horizon in epochs. 0 = use --epochs. Set this when "
+                         "--epochs is an early-stopping CAP rather than a plan, or the "
+                         "anneal barely moves before the run stops.")
+    ap.add_argument("--warmup-steps", type=int, default=300,
+                    help="Linear warmup steps before the cosine starts.")
+    ap.add_argument("--min-lr-factor", type=float, default=0.02,
+                    help="Cosine floor as a fraction of base LR (0.02 = decay to 2%%).")
+    ap.add_argument("--phase-cap", dest="phase_cap", action="store_true",
+                    help="Clip |target-0.5| to the confidence the game phase "
+                         "supports (training/phase_calibration.py). OFF by "
+                         "default because it was MEASURED WORSE: gate 0.4245 "
+                         "against 0.475 for raw targets, and worse on holdout "
+                         "AUC and move-match too. Verified applied (val loss "
+                         "0.586 vs 0.39), so that is a real negative result, "
+                         "not a wiring failure. Kept only to reproduce the A/B.")
+    ap.set_defaults(phase_cap=False)
+    ap.add_argument("--exclude-solved", action="store_true",
+                    help="Drop hands-empty race positions (both sides out of walls). "
+                         "cert_win resolves those exactly without the net, so training "
+                         "on them spends capacity search never uses. 21.79%% of this corpus.")
+    ap.add_argument("--min-delta",        type=float, default=0.0,
+                    help="val_loss improvement smaller than this counts as NO "
+                         "improvement for early stopping (the weights are still "
+                         "saved). Set ~1 order of magnitude below the current "
+                         "per-epoch gain; 0.0 keeps the old any-improvement rule.")
     ap.add_argument("--patience",         type=int, default=100,
                     help="Early-stop after N epochs with no val_loss improvement (0=disabled)")
     ap.add_argument("--value-targets",    default=None,
@@ -853,7 +1063,7 @@ def main():
     ap.add_argument("--ema-decay", type=float, default=0.999,
                     help="EMA decay for exported candidate weights (0 disables).")
     ap.add_argument("--stream-full-active-epoch", action="store_true",
-                    help="Train one cold-start epoch over every active labels.db row before steady-state 2048+5% epochs.")
+                    help="Train one cold-start epoch over every active labels.db row before steady-state 2048+5%% epochs.")
     ap.add_argument("--no-stream-phase-quota", action="store_true",
                     help="Disable opening/mid/endgame quota rebalance for streaming epochs")
     ap.add_argument("--defer-usage-commit", action="store_true",
@@ -1141,13 +1351,38 @@ def main():
         _ext = None
         if getattr(args, "value_targets", None):
             _ext = np.load(args.value_targets)
+            # Indexed by ABSOLUTE cache row, so a length mismatch does not raise --
+            # it silently pairs every position with some other position's label.
+            _n_rows = json.loads((_cdir / "meta.json").read_text(encoding="utf-8"))["n_total"]
+            if len(_ext) != _n_rows:
+                print(f"ERROR: --value-targets has {len(_ext):,} rows but the cache "
+                      f"has {_n_rows:,}. Rebuild it against this cache.")
+                sys.exit(1)
+            _nan = int(np.isnan(_ext).sum())
+            if _nan:
+                print(f"ERROR: --value-targets contains {_nan:,} NaN rows (champion-only "
+                      f"targets keep NaN where no label exists). The trainer has no "
+                      f"per-row mask, so those rows would poison the loss. Rebuild "
+                      f"without --champion-only.")
+                sys.exit(1)
+            _lo, _hi = float(_ext.min()), float(_ext.max())
+            if _lo < 0.0 or _hi > 1.0:
+                print(f"ERROR: --value-targets range {_lo:.4f}..{_hi:.4f} is outside "
+                      f"[0,1]. wdl_loss expects a WIN PROBABILITY, not a [-1,1] value.")
+                sys.exit(1)
             print(f"external value targets: {args.value_targets} "
-                  f"({len(_ext):,} rows, mean {_ext.mean():.4f})", flush=True)
-        train_ds = CachedDataset(_cdir, "train", external_targets=_ext)
-        val_ds   = CachedDataset(_cdir, "val", external_targets=_ext)
+                  f"({len(_ext):,} rows, mean {_ext.mean():.4f}, "
+                  f"range {_lo:.4f}..{_hi:.4f})", flush=True)
+        _cap = bool(args.phase_cap)
+        train_ds = CachedDataset(_cdir, "train", external_targets=_ext, exclude_solved=args.exclude_solved, phase_cap=_cap)
+        val_ds   = CachedDataset(_cdir, "val", external_targets=_ext, exclude_solved=args.exclude_solved, phase_cap=_cap)
         recent_val_ds = None
         if (_cdir / "recent_val_indices.npy").is_file():
-            recent_val_ds = CachedDataset(_cdir, "recent_val", external_targets=_ext)
+            recent_val_ds = CachedDataset(_cdir, "recent_val", external_targets=_ext, exclude_solved=args.exclude_solved, phase_cap=_cap)
+        # Loud either way: val loss is NOT comparable across this switch, because
+        # the cap changes the targets the validation set is scored against.
+        print(describe_phase_cap() if _cap
+              else "phase target cap: OFF (--no-phase-cap) -- raw 0/1 targets")
         print(f"Feature cache: {_cdir}")
         print(f"  train={len(train_ds):,}  val={len(val_ds):,}  (full corpus)")
         if recent_val_ds is not None:
@@ -1164,6 +1399,11 @@ def main():
 
             records, teacher_meta = load_teacher_value_training_records(
                 data_path,
+                # NOTE: 0 is NOT "no cap" -- the teacher loader takes this
+                # literally and requests zero positions. Falling back to 200k
+                # keeps that from being a crash, but it also means the caller
+                # must pass an explicit cap ABOVE the corpus size (currently
+                # 1,411,901) to train on all of it.
                 max_samples=int(getattr(args, "max_samples", 0) or 200_000),
                 min_samples=4 if args.micro else 64,
                 seed=int(getattr(args, "seed", 0) or 0),
@@ -1262,16 +1502,26 @@ def main():
             batch_size=micro_batch if args.micro else args.batch,
             shuffle=True,
             num_workers=0,
+            # CachedDataset.__getitems__ returns one pre-collated batch; the
+            # sampler and shuffle RNG are untouched, so batches are identical.
+            collate_fn=_unwrap_batched if isinstance(train_ds, CachedDataset) else None,
         )
     val_dl = (
         DataLoader(val_ds, batch_size=None, shuffle=False, num_workers=0)
         if isinstance(val_ds, IterableDataset)
-        else DataLoader(val_ds, batch_size=args.batch, shuffle=False, num_workers=0)
+        else DataLoader(val_ds, batch_size=args.batch, shuffle=False, num_workers=0,
+                        collate_fn=_unwrap_batched if isinstance(val_ds, CachedDataset) else None)
         if val_ds
         else None
     )
 
-    model     = HalfPW(args.weights).to(device)
+    model     = HalfPW(args.weights, fresh_h=args.fresh_h).to(device)
+    model.qat = bool(args.qat)
+    if model.qat:
+        print(f"QAT: ON  (forward sees int16-rounded weights; QA={QA:g} QB={QB:g})")
+    else:
+        print("QAT: off (f64 weights; the engine's int16 hot path will round them "
+              "at load, which is lossy -- pass --qat for the real thing)")
     print(f"Model: NET_H={model.h} (from {args.weights} header)")
     optimizer = build_optimizer(
         model,
@@ -1372,6 +1622,40 @@ def main():
     print(f"  train_samples={len(train_ds):,}  ~{steps_per_epoch:,} steps/epoch  "
           f"log_every={args.log_every or 'off'}  log_interval={args.log_interval_sec or 0}s",
           flush=True)
+    # ---- LR schedule -------------------------------------------------------
+    # Until now LR was FLAT for the whole run -- there was no scheduler at all
+    # (the cosine settings quoted in some notes came from Claustrophobia's
+    # production8.kv, not from here). Flat LR at a converged point makes the net
+    # bounce around the minimum instead of settling into it.
+    #
+    # The horizon is decoupled from --epochs on purpose: with early stopping,
+    # --epochs is a CAP, not a plan. Annealing over 100 epochs when the run stops
+    # at 20 would decay only a fifth of the way and do almost nothing. Set
+    # --schedule-epochs to the horizon you actually expect to train for.
+    #
+    # Per-group base LRs are snapshotted and scaled by a common factor, so Muon
+    # and its AdamW fallback keep their different LRs (see build_optimizer's
+    # aux_lr) instead of being flattened to one value.
+    base_lrs = [g["lr"] for g in optimizer.param_groups]
+    lr_factor = None
+    if args.schedule == "cosine":
+        _sched_epochs = args.schedule_epochs or args.epochs
+        _total = max(1, _sched_epochs * max(1, steps_per_epoch))
+        _warm = max(0, args.warmup_steps)
+        _floor = (args.min_lr_factor if args.min_lr_factor > 0 else 0.02)
+
+        def lr_factor(s, _total=_total, _warm=_warm, _floor=_floor):
+            if _warm and s < _warm:
+                return (s + 1) / _warm
+            p = min(1.0, (s - _warm) / max(1, _total - _warm))
+            return _floor + (1.0 - _floor) * 0.5 * (1.0 + math.cos(math.pi * p))
+
+        print(f"LR schedule: cosine over {_sched_epochs} epochs "
+              f"({_total:,} steps), warmup {_warm}, floor {_floor:g}x "
+              f"(base lr {base_lrs[0]:g} -> {base_lrs[0]*_floor:g})", flush=True)
+    else:
+        print(f"LR schedule: flat (lr={base_lrs[0]:g})", flush=True)
+
     model.train()
 
     def _maybe_log_progress(
@@ -1500,6 +1784,10 @@ def main():
                     phases=batch_phases,
                     weights=sample_w.detach().cpu().numpy(),
                 )
+            if lr_factor is not None:
+                f = lr_factor(step)
+                for g, base in zip(optimizer.param_groups, base_lrs):
+                    g["lr"] = base * f
             optimizer.zero_grad()
             out  = model(batch)
             loss = wdl_loss(out, batch["target"], args.scale, sample_w)
@@ -1583,7 +1871,11 @@ def main():
         if weight_diag is not None:
             weight_diag.log()
             weight_diag.write_json(out_dir / f"epoch_weight_diagnostics_{epoch + 1:04d}.json")
-        if isinstance(train_ds, CachedDataset):
+        # --no-usage-commit previously guarded only the streaming/DB path, so a
+        # feature-cache run retired rows regardless. Retirement is built for a
+        # continuous self-play pool where fresh data keeps arriving; on a FROZEN
+        # corpus (champion distillation) it just deletes 10% of the training set.
+        if isinstance(train_ds, CachedDataset) and not args.no_usage_commit:
             from position_usage import bump_epoch
 
             rows_to_bump = epoch_rows_used if epoch_rows_used is not None else train_ds.indices
@@ -1608,7 +1900,9 @@ def main():
         val_t0 = time.perf_counter()
         val_loss = run_val()
         recent_val_loss = (
-            run_val(DataLoader(recent_val_ds_ref, batch_size=args.batch, shuffle=False, num_workers=0))
+            run_val(DataLoader(
+                recent_val_ds_ref, batch_size=args.batch, shuffle=False, num_workers=0,
+                collate_fn=_unwrap_batched if isinstance(recent_val_ds_ref, CachedDataset) else None))
             if recent_val_ds_ref is not None and len(recent_val_ds_ref) > 0
             else None
         )
@@ -1661,12 +1955,27 @@ def main():
             f"update/param={upd_ratio:.2e}  pred_mean={diag.get('pred_mean', 0):.4f}",
             flush=True,
         )
+        # A "new best" still saves on ANY improvement -- never throw away a better
+        # net. But only an improvement larger than --min-delta resets the patience
+        # counter. Without that, a 1e-9 wobble looks like progress and the run
+        # never plateaus: late epochs improve by ~1e-4 and shrinking, so noise
+        # alone can keep resetting patience indefinitely.
+        improved_enough = val_loss < best_val - args.min_delta
         if val_loss < best_val:
             best_val = val_loss
-            no_improve = 0
+            if improved_enough:
+                no_improve = 0
+            else:
+                no_improve += 1
             save_checkpoint(str(out_dir / "best.pt"), model, optimizer, step, epoch + 1, best_val, ema_state)
             save_export_weights(model, out_dir / "net_weights_best.bin", ema_state)
-            print(f"  ** new best val_loss={best_val:.5f}")
+            print(f"  ** new best val_loss={best_val:.5f}"
+                  + ("" if improved_enough
+                     else f"  (gain < min_delta {args.min_delta:g}; plateau {no_improve}/{patience})"))
+            if patience and no_improve >= patience:
+                print(f"\nEARLY STOP: val_loss gains stayed below min_delta={args.min_delta:g} "
+                      f"for {patience} consecutive epochs (best={best_val:.5f}).  Stopping.")
+                break
         elif args.micro:
             # Micro-train has no val split — persist latest weights for checkpoint resume.
             save_export_weights(model, out_dir / "net_weights_best.bin", ema_state)
