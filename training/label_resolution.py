@@ -511,10 +511,59 @@ def pick_outcome_near_engine(
 
     preferred = 1.0 if anchor > 0.0 else -1.0
     candidates = (float(prior_value), float(new_value))
-    # Prefer hard ±1 when present; otherwise pick the value closer to preferred.
-    hard = [c for c in candidates if abs(abs(c) - 1.0) < 1e-9]
-    pool = hard if hard else list(candidates)
-    return min(pool, key=lambda c: abs(c - preferred))
+
+    # Disagreement is about WHO WON, so resolve it on SIGN alone and keep the
+    # winning sample's magnitude untouched.
+    #
+    # This used to prefer a candidate sitting exactly at ±1, then otherwise take
+    # the one closest to `preferred`. Both rules are magnitude-based, and that is
+    # only harmless while every outcome IS ±1. Under distance-to-terminal
+    # discounting (`discount_outcome`) a target's magnitude encodes how far the
+    # position was from the end, so "closest to ±1" means "the observation from
+    # the shortest game" and the ±1 preference means "the one position that was
+    # terminal" -- either way the merge silently walks the target back toward the
+    # undiscounted value it was the whole point of the discount to move away
+    # from. Sign agreement carries the disagreement; magnitude carries the
+    # distance, and nothing here may touch it.
+    agree = [c for c in candidates if (c > 0.0) == (preferred > 0.0) and c != 0.0]
+    if len(agree) == 1:
+        return agree[0]
+    # Both agree with the anchor, or neither does: there is no disagreement for
+    # the anchor to arbitrate, so fall back to the running mean.
+    return merge_outcome_sample(prior_value, prior_n, new_value)
+
+
+def discount_outcome(value_stm: float, ply: int, total_plies: int,
+                     gamma: float) -> float:
+    """Decay a decisive outcome by its distance from the end of the game.
+
+    `target = winner_sign * gamma^(total_plies - 1 - ply)`, the rule
+    Claustrophobia trains on (`selfplay.value_discount`, production gamma 0.99).
+    At 0.99 a win 20 plies out is worth 0.818 and one 80 plies out 0.448, so
+    converting a won position outranks shuffling in it.
+
+    This exists because 63.5% of our cache targets are hard 0.0/1.0 -- every
+    position of a won game is labelled a certain win, which drags the evaluator
+    to its output ceiling and flattens the ranking search needs. Note this is a
+    DIFFERENT axis from the walls-in-hand phase cap, which gated 0.4245 vs 0.475
+    uncapped: distance-to-terminal, not game phase.
+
+    MUST be applied per game observation, BEFORE labels aggregate by pos_key.
+    One position occurs at different plies in different games, so a discount
+    applied after aggregation would invent a ply. `gamma=1.0` is an exact no-op.
+    """
+    g = float(gamma)
+    if not (0.0 < g <= 1.0):
+        raise ValueError(f"value discount gamma must be in (0, 1], got {gamma!r}")
+    if g == 1.0:
+        return float(value_stm)
+    n = int(total_plies) - 1 - int(ply)
+    if n < 0:
+        raise ValueError(
+            f"ply {ply} is past the end of a {total_plies}-ply game; the "
+            f"exponent must never be derived from cache row order"
+        )
+    return float(value_stm) * (g ** n)
 
 
 def resolve_position_labels(

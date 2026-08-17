@@ -151,6 +151,36 @@ BEGIN
 END;
 """
 
+# Distance-to-terminal outcome discount (Claustrophobia `selfplay.value_discount`).
+# 1.0 = OFF and an exact no-op, which is the default: turning this on changes
+# every outcome label written from here on, so it is an explicit, one-experiment
+# decision, never something a run picks up by accident.
+#
+# Set it for a discounted re-import with:
+#     $env:VALUE_DISCOUNT_GAMMA = '0.99'
+#
+# It does NOT invalidate the feature cache. The target is fv[0] and nothing else
+# (build_cache_from_labels_db.py zeroes it before storing the vector), so a
+# discounted re-import needs `--incremental`, never `--rebuild-features`.
+def _discount_gamma_from_env() -> float:
+    raw = os.environ.get("VALUE_DISCOUNT_GAMMA", "1.0")
+    try:
+        g = float(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(
+            f"VALUE_DISCOUNT_GAMMA={raw!r} is not a number. Unset it for the "
+            f"default 1.0 (no discount), or set 0.99 for the Claustrophobia rule."
+        )
+    if not (0.0 < g <= 1.0):
+        raise SystemExit(
+            f"VALUE_DISCOUNT_GAMMA={g} is out of range; must be in (0, 1]. "
+            f"1.0 disables the discount."
+        )
+    return g
+
+
+VALUE_DISCOUNT_GAMMA = _discount_gamma_from_env()
+
 LABELS_SCHEMA = """
 -- labels.db: positions + per-source value labels for NNUE training.
 -- Multiple sources per position are kept as separate rows; training resolves
@@ -664,7 +694,8 @@ def write_batch(
     games_db.execute("BEGIN")
     labels_db.execute("BEGIN")
     try:
-        from label_resolution import merge_outcome_sample, pick_outcome_near_engine, stm_from_eval_cp
+        from label_resolution import (discount_outcome, merge_outcome_sample,
+                                       pick_outcome_near_engine, stm_from_eval_cp)
 
         for game_id, moves, outcome_p0, nn_vals, source, line_hash in unique_batch:
             pos_rows: list[tuple] = []
@@ -696,6 +727,13 @@ def write_batch(
 
                 # Hard outcome (flipped to current-player perspective)
                 outcome_stm = float(outcome_p0) if stm == 0 else float(-outcome_p0)
+                # Distance-to-terminal discount, applied HERE and nowhere else:
+                # this is inside the game walk, so `k` and `len(moves)` are the
+                # real ply and real game length, and the labels table below
+                # aggregates by pos_key -- after this point the ply is gone and
+                # any discount would be invented. gamma=1.0 is an exact no-op.
+                outcome_stm = discount_outcome(outcome_stm, k, len(moves),
+                                               VALUE_DISCOUNT_GAMMA)
                 label_rows.append((key, f"{source}_outcome", outcome_stm))
 
                 # Soft value if available (already current-player perspective, -1..1).
