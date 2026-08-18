@@ -568,16 +568,25 @@ def play_one_game(
             session = sessions.for_side(is_p0)
             if not session.sync(moves) or not session.alive():
                 mv = None
-            elif nodes and nodes > 0:
-                mv = session.go_nodes(nodes)
             else:
-                # go_detailed, not go: it returns the same bestmove plus the
-                # search's root score. That score is the ONE label this pipeline
-                # never had -- a value from a real search, deeper than the net's
-                # own depth-0 eval. Stockfish trains predominantly on exactly
-                # this signal (nnue-pytorch --lambda), and it costs nothing here
-                # because the search already ran to choose the move.
-                det = session.go_detailed(time_sec)
+                # ALWAYS the _detailed form, node budget or clock. It returns the
+                # same bestmove PLUS the search's root score, and that score is
+                # the ONE label this pipeline never had -- a value from a real
+                # search, deeper than the net's own depth-0 eval. Stockfish
+                # trains predominantly on exactly this signal (nnue-pytorch
+                # --lambda), and it costs nothing here because the search already
+                # ran to choose the move.
+                #
+                # The node branch used to call the plain `go_nodes`, which
+                # returns a move and nothing else. Switching generation to node
+                # budgets would therefore have stopped producing `*_search`
+                # labels ENTIRELY -- silently, with games still accumulating and
+                # every stage reporting success. Those labels are ~19% of the
+                # corpus and the only input the lambda blend has, so the corpus
+                # would have quietly reverted to pure hard outcomes, which is the
+                # exact failure we are trying to train our way out of.
+                det = (session.go_nodes_detailed(nodes) if nodes and nodes > 0
+                       else session.go_detailed(time_sec))
                 mv = det.get("bestmove")
                 info = det.get("info") or {}
                 rs = info.get("rootScore")
@@ -918,7 +927,7 @@ def _worker_sessions(w_p0: Path, w_p1: Path) -> GameSessions:
 
 
 def _worker(args: tuple) -> dict:
-    seed, game_idx, time_sec, current, previous, p_same_net = args
+    seed, game_idx, time_sec, current, previous, p_same_net, nodes = args
     # Mix in entropy that differs per RUN, not just per game index. With the
     # default seed=0 that main() never overrides, game i drew the SAME opening in
     # every batch, so batch 1 filled the line-hash store and every later batch was
@@ -971,6 +980,7 @@ def _worker(args: tuple) -> dict:
     sessions = _worker_sessions(w_p0, w_p1)
     result = play_one_game(gid, time_sec, w_p0, w_p1, mixed, current_is_p0,
                            sessions=sessions,
+                           nodes=nodes,
                            opening_exploration=opening_cfg,
                            prefix_index=prefix_index,
                            rng=rng)
@@ -1013,6 +1023,7 @@ def run_batch(
     p_same_net: float = 0.7,
     write_db: bool = True,
     seed: int = 0,
+    nodes: int | None = None,
     games_db_path: Path = GAMES_DB_PATH,
     labels_db_path: Path = LABELS_DB_PATH,
 ) -> tuple[SelfPlayStats, list[dict]]:
@@ -1022,7 +1033,7 @@ def run_batch(
         raise FileNotFoundError(f"current weights missing: {current}")
 
     prev = previous if previous.is_file() else current
-    tasks = [(seed, i, time_sec, current, prev, p_same_net) for i in range(n_games)]
+    tasks = [(seed, i, time_sec, current, prev, p_same_net, nodes) for i in range(n_games)]
 
     ctx = mp.get_context("spawn")
     with ctx.Manager() as mgr:
@@ -1079,6 +1090,7 @@ def run_batch_streaming(
     previous: Path,
     p_same_net: float = 0.7,
     seed: int = 0,
+    nodes: int | None = None,
     games_db_path: Path = GAMES_DB_PATH,
     labels_db_path: Path = LABELS_DB_PATH,
 ) -> tuple[SelfPlayStats, list[dict]]:
@@ -1089,7 +1101,7 @@ def run_batch_streaming(
         raise FileNotFoundError(f"current weights missing: {current}")
 
     prev = previous if previous.is_file() else (DEFAULT_FROZEN if DEFAULT_FROZEN.is_file() else current)
-    tasks = [(seed, i, time_sec, current, prev, p_same_net) for i in range(n_games)]
+    tasks = [(seed, i, time_sec, current, prev, p_same_net, nodes) for i in range(n_games)]
 
     games_db = open_db(games_db_path, GAMES_SCHEMA)
     labels_db = open_db(labels_db_path, LABELS_SCHEMA)
@@ -1245,6 +1257,14 @@ def main() -> int:
     ap.add_argument("--games", type=int, default=512)
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--time", type=float, default=4.0)
+    # Node budget instead of a clock. Preferred for generation: with 8
+    # workers a fixed move time gives fewer nodes whenever the box is busy,
+    # so label quality silently tracks machine load. A node budget is
+    # load-invariant, so every game in the corpus got the same search.
+    # Requires an engine with the node-budget implementation (683fc79);
+    # before it, an unknown budget fell through to a silent ~4s search.
+    ap.add_argument("--nodes", type=int, default=None,
+                    help="fixed node budget per move; overrides --time")
     ap.add_argument("--current", type=Path, default=DEFAULT_CURRENT)
     ap.add_argument("--previous", type=Path, default=DEFAULT_PREVIOUS)
     ap.add_argument("--same-net-pct", type=float, default=0.7)
@@ -1262,6 +1282,7 @@ def main() -> int:
             n_games=args.games,
             threads=args.threads,
             time_sec=args.time,
+            nodes=args.nodes,
             current=args.current,
             previous=args.previous,
             p_same_net=args.same_net_pct,
@@ -1273,6 +1294,7 @@ def main() -> int:
             n_games=args.games,
             threads=args.threads,
             time_sec=args.time,
+            nodes=args.nodes,
             current=args.current,
             previous=args.previous,
             p_same_net=args.same_net_pct,

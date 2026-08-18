@@ -299,13 +299,19 @@ def wait_for_quiet_box(max_wait_sec: int = 300) -> dict:
 
 
 def stage_generate(games: int, threads: int, move_time: float, champion: Path,
-                   previous: Path) -> dict:
+                   previous: Path, gen_nodes: int | None = None) -> dict:
     g0, l0 = corpus_counts()
     w0 = dag_width()
     nodes0 = dag_nodes_total()
+    # Budget: nodes if given, else the clock. Nodes is preferred for generation
+    # because 8 workers on a loaded box get fewer nodes per move at a fixed time,
+    # so label quality would silently track machine load; a node budget is
+    # load-invariant and every game in the corpus gets the same search.
+    budget = (["--nodes", str(gen_nodes)] if gen_nodes
+              else ["--time", str(move_time)])
     cmd = [*PY, str(_TRAINING / "self_play_overnight.py"),
            "--games", str(games), "--threads", str(threads),
-           "--time", str(move_time), "--stream-db",
+           *budget, "--stream-db",
            "--current", str(champion), "--previous", str(previous)]
     rc, tail = run(cmd, timeout=6 * 3600)
     g1, l1 = corpus_counts()
@@ -661,6 +667,9 @@ def main() -> int:
                     help="Seconds per move during generation. Higher = better "
                          "labels (deeper search behind every *_search value).")
     ap.add_argument("--gate-games", type=int, default=1000)
+    ap.add_argument("--gen-nodes", type=int, default=10000,
+                    help="node budget per move during generation (load-invariant; "
+                         "0 falls back to --gen-move-time)")
     ap.add_argument("--gate-move-time", type=float, default=0.01)
     ap.add_argument("--gate-workers", type=int, default=8)
     ap.add_argument("--epochs", type=int, default=2)
@@ -730,9 +739,11 @@ def main() -> int:
         rec: dict = {"cycle": cycle, "started": datetime.now(timezone.utc).isoformat()}
         log(f"===== cycle {cycle}/{args.cycles} =====")
         try:
-            log(f"  generate {args.games_per_cycle} games @ {args.gen_move_time*1000:.0f}ms ...")
+            log(f"  generate {args.games_per_cycle} games @ "
+                f"{str(args.gen_nodes)+' nodes' if args.gen_nodes else str(int(args.gen_move_time*1000))+'ms'} ...")
             rec |= stage_generate(args.games_per_cycle, args.gen_threads,
-                                  args.gen_move_time, champion, previous)
+                                  args.gen_move_time, champion, previous,
+                                  gen_nodes=args.gen_nodes or None)
             log(f"    +{rec['games_added']:,} games, +{rec['labels_added']:,} labels")
             log(f"    exploration: {rec.get('sampled_moves','?')} sampled moves, "
                 f"{rec.get('left_dag','?')} games left the tree, "
