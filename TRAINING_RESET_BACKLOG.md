@@ -130,6 +130,273 @@ Phases are ordered by dependency, not preference.
 - **4.3** NPS gap (~850k vs 1,200k) and `eval-packed-batch` building a full
   search object per position (~6 ms) — independent wins.
 
+### Phase 6 — Engine hot path (added 2026-08-21, from the search review)
+
+Review of `src/titanium/search` at v19.8.3, NOW PROFILED (2026-08-21,
+`search_bench profile --sec 25`, bench-instrument build, 4.09M nodes, depth 12,
+commit ed44959). Percentages are `pct_measured` and THEY NEST — `evaluate`
+contains nnue_prep/infer/misc/tail; treat siblings, not sums.
+
+Caveat: the profile build carries the timers themselves, so absolute nps
+(391k) is depressed vs a clean release build. The RANKING is what is valid.
+
+MEASURED COSTS, biggest first:
+
+| op | pct | calls/node | ns/call | finding |
+|---|---|---|---|---|
+| evaluate (outer) | 40.95 | 0.985 | 1063 | — |
+| . eval_nnue_prep | 18.24 | 0.744 | 627 | — |
+| nnue_incr_update | 9.72 | 0.599 | 415 | — |
+| **order_moves** | **12.39** | 0.087 | 3649 | **6.1** |
+| **. order_sort** | **10.03** | 0.087 | 2953 | **6.1** |
+| refresh_dist | 11.15 | 1.601 | 178 | 6.2 |
+| gen_moves | 8.14 | 0.087 | 2398 | — |
+| wall_legality | 7.10 | 0.087 | 2092 | — |
+| collect_wall_orientation | 6.51 | 0.172 | 966 | NEW |
+| nnue_full_refresh | 5.60 | 0.094 | 1531 | NEW |
+| qsearch reflood (sites 2+3) | ~3.4 | 0.818 | 73/140 | **6.7** |
+| cat_heatmap | 3.25 | 0.026 | 3235 | 6.4 |
+| wall_path_trial | 3.22 | 1.019 | 81 | — |
+| make+unmake | 4.04 | 0.876 | 63/55 | — |
+
+HEADLINE: **ordering costs more than move generation** (3649 vs 2398 ns per
+interior node), and the insertion sort alone is 10% of measured search time.
+6.1 is the confirmed top win, exactly as the static read guessed.
+
+Only 8.7% of nodes generate moves (`calls_per_node` 0.087) — the tree is
+overwhelmingly leaves, so anything charged per INTERIOR node is ~11x cheaper
+than it looks per node, and anything per leaf is ~11x dearer.
+
+DONE (merged to main):
+- **6.0** Tablebase out of live search. Two null 1000-game gates (3000 nodes
+  0.499 lb95 0.4681; 10 ms 0.500 lb95 0.4691). Merged ed44959. LEDGER T-001.
+- **6.15** Eval score bands, proven outranks guessed, enforced by `const
+  assert`. 3000 nodes 0.5050 lb95 0.4741; 10 ms 0.5210 lb95 0.4900. Both above
+  even, NEITHER proven -> merged on the correctness argument with NO Elo claim.
+  Merged 286c4c4. LEDGER T-002. Full entry retained below.
+- **6.23** Three stale tests were failing on main and nobody had run the suite.
+  Two froze facts about which nets existed (the champion is `tlv=true, h=64,
+  wh_active=true`, so "shipped blobs are inert" and "no shipped blob is TLV"
+  were both false). The third looked like a soundness bug and was not: the
+  two-wall fixture's score oscillates (-576, +316, -432, -65) until depth 12
+  then sits at +310; the assertion sampled depth 10, inside the oscillation.
+  Diagnosed by printing score-vs-depth rather than nudging until green.
+  Committed 647f679 on `fix/stale-wh-shipped-test` (test-only, needs no gate).
+  PROCESS: the full lib suite is **63 s** on an idle box -- it only exceeded
+  five minutes because training was saturating the CPU. Run it before EVERY
+  merge; two merges went out today on targeted subsets, which is how three
+  failures survived.
+
+DONE (branch, gating now):
+- **6.10 / 6.11** on `feat/wall-ignore-default`: the certificate's per-call
+  `Instant::now()` and five contiguous shared AtomicU64s are compiled out of
+  release (they shared one cache line and every Lazy SMP worker would have
+  written it on ~44% of nodes), and `TITANIUM_WALL_IGNORE_LOSS_CERT` is gone --
+  the certificate is ON by default per hard rule 2. The test that asserted the
+  env var was REQUIRED (`feature_disabled_returns_none_without_env`) is
+  replaced by one asserting it is on by default and fires with walls in hand.
+  See 6.19 for the fire rate, which predicts this gate loses.
+
+Behaviour-preserving (verify by node-count parity at fixed depth, then bench
+nps — no strength gate needed to prove correctness, only to claim Elo):
+- **6.1 — TRIED, NEGATIVE, DO NOT REDO (2026-08-21).** Lazy stable selection
+  replacing the O(n^2) sort is **4.4% SLOWER**, measured twice at n=1000 games:
+  3000-node gate 0.5010 (nodes identical 2791.5 both sides => ordering provably
+  unchanged) but engine_ms 65.87 vs 65.07; 10 ms gate 0.4950 with 2315.9 vs
+  2419.4 nodes/move. nps ratio 0.9544 and 0.9568 — two independent agreeing
+  measurements over ~62,000 plies.
+  WHY: insertion sort is ADAPTIVE. The scoring pass already puts TT move,
+  killers and countermove near the front, so the list arrives nearly sorted and
+  the sort runs close to O(n). Selection pays an unconditional O(n) scan plus a
+  rotate per move consumed, and LMP `continue`s still consume indices, so nodes
+  walk far enough down the list to lose. The premise "most nodes cut on move
+  1-2" does not hold at this node count.
+  The 10.03% `order_sort` cost is REAL but is not recoverable this way. If
+  anyone retries: the win would have to come from not SCORING all 130 moves,
+  not from changing the sort. Branch `perf/lazy-move-selection` kept, unmerged.
+- **6.2** `search_impl.rs:6449` — `pre_d0`/`pre_d1` are loop-invariant but
+  recomputed per move; `dist_in_layers` is a linear scan over up to 81 u128
+  layers. 260 scans/node instead of 2.
+- **6.3 STILL OPEN** `search_impl.rs:6359/6407` — `heat_by_id` (1 KB) +
+  `cat_heats` (640 B) zeroed and zero-filled at every interior node, wholly
+  dead at depth 1 where `cat_lmr_active` is false.
+  CAUTION: the `cat_heats` deletion was implemented, but only as a passenger on
+  `perf/lazy-move-selection`, which was REJECTED (4.4% slower). It is NOT on
+  main. Redo it standalone -- it is behaviour-preserving on its own and was
+  never the reason that branch lost.
+- **6.4** `cat/build.rs:721` — `build_impact_heatmap` clones all 648 B of
+  `CatV5Heatmaps` out of the RwLock cache and default-zeroes 405 B of
+  `CorridorAttention` to keep 162 B.
+- **6.5** `search_impl.rs:5759` — `&dyn Fn(u8) -> u8` distance lookup blocks
+  inlining, one indirect call per pawn move.
+- **6.13 (UNCONFIRMED, profile says 6.51%)** `collect_wall_orientation` —
+  966 ns/call at 0.172 calls/node. Found by the profile, never examined.
+  DO NOT TRUST THE 6.51%: see the observer-effect warning above. `order_sort`
+  read 10.03% and replacing that sort moved end-to-end speed by -0.5%. Confirm
+  with an A/B gate (`gate.py` prints per-ply engine ms) BEFORE spending a day
+  here.
+- **6.14 (UNCONFIRMED, profile says 5.60%)** `nnue_full_refresh` — 382k full
+  refreshes (0.094/node) at 1531 ns vs 2.45M incremental at 415 ns. One full
+  costs 3.7 incrementals; worth asking why 9.4% of eval calls need one. Same
+  observer-effect caveat as 6.13 -- confirm by gate, not by profile.
+
+Changes search results (each owes its own gate):
+- **6.6** `search_impl.rs:6171` — `ab_pre_leaf_race_guards` runs BEFORE the TT
+  probe, so a node the TT would cut instantly can first pay
+  `one_side_broke_race_bound` -> `race_tbl(false)` -> a full retrograde build.
+- **6.7 (measured ~3.4%, PROMOTED)** `search_impl.rs:5949` —
+  `q_search_wall_dist_changed` unmakes, refloods, remakes, refloods for one
+  bool. The profile shows 1,671,715 calls to EACH of the unmake/remake refresh
+  sites (0.41/node) and every unmake-side call takes the FULL path
+  (`full: 1671715`). `wall_incr_refresh_flags` answers "can the distance have
+  changed" with zero floods and is already trusted for exactly that at 6503.
+  Best cost/effort ratio after 6.1.
+
+Correctness / soundness:
+- **6.8 (HIGH)** `search_impl.rs:4723` — `pawns_are_race_separated` is a
+  Chebyshev > 2 guard, the ONLY pawn-interaction guard on
+  `one_wall_holder_winner`; `one_wall_nonholder_winner` has none. The sibling
+  project RETRACTED race1w's soundness for exactly this ("Chebyshev guard
+  insufficient", forced win flipped to a loss 10/10, wrong signs exported as
+  perfect labels) while its +19.4 Elo measurement stood. Ours may be safe
+  because it resolves through `race_tbl`'s retrograde solve rather than a
+  topology rule — UNVERIFIED. Failure mode is label poisoning. Settle by
+  enumeration, the way 6.0 was settled.
+- **6.9** `search_impl.rs:4316` — the after-CAT branch skips the refresh on
+  `cached_stamp` alone while the ordinary branch also requires
+  `dist_indices_valid_for_current_topology()`, and `pending_cat_child_ply`
+  goes stale when the CAT child returns early from `ab_node_guard`. Either
+  the check is needed (fast path unsound) or it is not (every other node pays
+  for nothing). Both cannot be right.
+
+Reverse futility (RFP), measured 2026-08-21:
+- **RFP is one of the most active things in the search.** Feature-gated counters
+  on `exp/rfp-margin`: `rfp_eligible` 1,845,134 (0.452/node), `rfp_fire`
+  1,503,982 (0.368/node), `rfp_beta_guard` 5. It prunes **81.5% of eligible
+  nodes and 36.8% of ALL nodes** at the current 100*depth. Any claim that it is
+  dead or marginal is wrong -- it was checked.
+- **6.17 NEGATIVE: margin 60 (100*depth -> 60*depth).** Suggested externally;
+  gated and does not ship.
+    3000 nodes 509-491-0  0.5090  lb95 0.4780  (nodes 1.0006, depth 8.160/8.110)
+    10 ms      480-517-3  0.4815  lb95 0.4507  (nodes 1.0148, depth 8.029/7.738)
+  Over-pruning, and the telemetry SHOWS it rather than implying it: at 10 ms the
+  candidate takes 1.5% MORE nodes and goes 0.29 plies DEEPER, and still scores
+  worse. It buys depth and the depth is not worth the accuracy it prunes away.
+  Neither result is proven (the 10 ms CI spans 0.5), but nothing recommends it.
+  Branch `exp/rfp-60` kept as the record.
+- **6.18 NEGATIVE: margin 140.** 3000 nodes 506-494-0 0.5060 lb95 0.4750;
+  10 ms 488-509-3 0.4895 lb95 0.4586.
+  **SWEEP COMPLETE — 100*depth is a local optimum, stop tuning it.** Both
+  neighbours lose at the clock (60: 0.4815, 140: 0.4895) and both look mildly
+  positive at fixed nodes (0.5090, 0.5060), which is the signature of a tuned
+  parameter surrounded by +-3.1% noise. Branches `exp/rfp-60`, `exp/rfp-140`
+  kept as the record. Do not retune the margin against THIS net; retune only
+  if the eval scale changes (see 6.16 -- the margin is denominated in eval
+  units, and ours are not anchored, so a net swap silently redefines it).
+- Whatever wins is an EMPIRICAL number, not a principled one. 60 came from
+  chess, where Stockfish sits at 75-80 because 100 ~ one pawn. See 6.16: our
+  unit is anchored to nothing, so the winning margin is itself evidence about
+  what a point MEANS here.
+
+Extension heads + calibrated bounds (design, 2026-08-21):
+- **6.19 — the wall-ignorance certificate starves because it demands a PROOF.**
+  Measured with it switched on: `wall_ignore_calls` 1,059,979,
+  `wall_ignore_decisive` **4**. It runs on ~44% of nodes to produce four cuts.
+  The zero-delay-corridor condition needs EVERY edge of the shortest path to
+  have no alternative, which essentially never holds on an open 9x9.
+- **6.20 — extension heads are the way to make it fire, but they must not be
+  fed into the PROVEN band.** `training/tools/ext_head/` already trains
+  `ext_me`/`ext_opp` (softplus >= 0) with
+  `eval = (d_opp + ext_opp) - (d_me + ext_me)` in PLIES, on the principle "BFS
+  supplies a provable lower bound; the network only supplies the gap".
+  ENGINE-SIDE INFERENCE DOES NOT EXIST ON MAIN: no `NNUE_DISTANCE_MODE`, no
+  `extnnue`, no `ext_me`/`ext_opp` anywhere in `src/`. The README's
+  `TITANIUM_NNUE_DISTANCE_MODE=adversarial` refers to a capability main does not
+  have -- which is why the training readiness gate fails against main.
+  DESIGN CONSTRAINT: a prediction-fed certificate is NOT a certificate. Emitting
+  `RACE_WIN_FLOOR` from a learned estimate re-creates the 6.15 inversion with a
+  learned component wearing a proof's score, and the const assert will NOT catch
+  it because the score leaves through the proven path.
+  SOUND FORM: predict an INTERVAL, not a point. Use the pessimistic extension
+  for your own path and the optimistic one for the opponent's, and fire when
+  `d_me + ext_me_hi < d_opp + ext_opp_lo`. Calibrate the quantile against the
+  corpus so the empirical violation rate is known, then give it its OWN band
+  between proven and guessed. This is also the two-sided distance bound asked
+  for separately.
+  BONUS: that eval is denominated in plies with no sigmoid and no cp scale, so
+  adopting it resolves 6.16 as a side effect and makes every margin (RFP
+  included) stable across net swaps.
+- **6.21 — the extension head was the right answer to the WRONG question.**
+  It was pointed at EVAL (`eval = (d_opp+ext_opp) - (d_me+ext_me)`), where it
+  competes with the NNUE at the NNUE's own job. The certificate is what needs
+  it: the certificate needs better BOUNDS, the eval needs STRENGTH, and those
+  are different objectives with different losses.
+    * as an evaluator: mean regression, judged by eval error / AUC
+    * as a bound:      QUANTILE regression (pinball loss at tau), judged by
+                       VIOLATION RATE -- how often reality beat the bound
+  Retraining the same architecture against the second objective is most of the
+  work already done, pointed somewhere useful.
+- **6.22 — walls in hand is a PROVABLE CEILING on extension, and the 121
+  buckets are a ladder of them.** With `w` opponent walls left, extension is
+  capped by what `w` walls can physically cost; at **w = 0 the extension is
+  provably ZERO**. The hands-empty race we already solve exactly is therefore
+  the CORNER CELL of the 121-table, not a separate mechanism -- the general
+  bound degenerates to it.
+  This makes the learned component safe by construction:
+      ext_bound(bucket) = min( provable_ceiling(walls_in_hand),
+                               learned_quantile(tau) )
+  The head can only TIGHTEN inside a proven envelope, never exceed it. Worst
+  case it contributes nothing and we keep today's sound-but-weak bound; best
+  case it tightens hard in the buckets where it is calibrated. That is how a
+  learned predictor earns a place beside a certificate WITHOUT the 6.15
+  inversion -- it is clamped by the proof rather than trusted over it.
+  CURRICULUM: train where ground truth exists (endgames -- the tablebase gives
+  TRUE extension), then stretch outward, using the 121 buckets to measure
+  per-cell violation rate. That per-cell number is exactly "when should it
+  blend and by how much", measured rather than guessed.
+
+Score units / comparability (added 2026-08-21):
+- **6.15 (HIGH) — the static score ladder is inverted w.r.t. evidence.**
+  `evaluate()` can return, for the same side, any of:
+    unproven distance heuristic  3000 + 50*delta  (up to ~3900)   search_impl.rs:4900
+    PROVEN win certificate       2500                             search_impl.rs:5196
+    PROVEN broke-race bound      1800/-1800                       search_impl.rs:5186
+  The comment on 4900 calls it "Distance heuristic fallback (unproven)" and it
+  still outranks both certificates. The three are mutually exclusive WITHIN a
+  node (they key off wall counts: both-zero / exactly-one-zero / 1-2 walls), so
+  this is not a self-contradiction at one node — it is a cross-node
+  COMPARABILITY bug. The parent compares siblings, so "I am ahead on distance
+  with empty hands" (guess, 3000+) beats "I have a PROVEN won race with one
+  wall left" (1800). The search will steer toward the unproven branch.
+  Fix direction: proven scores must dominate unproven ones by construction, the
+  way the ORD_* move-ordering tiers already do (see the comment at
+  search_impl.rs:104 — "These are bands, not points: every score a tier can
+  emit lies strictly inside its own range"). The eval has no such discipline.
+  Same class of bug, already solved once in this file for ordering.
+- **6.16** While there: the unit itself. Bands in use are net ~+-100..500
+  (trained at `--scale 400`), guards at +-2000 (RFP, correction history,
+  null-move admissibility), soft race 1800/2500, unproven race 3000+,
+  RACE_MATE 32_000 (RACE_MAX_PLIES 1_024 so proven races occupy
+  30_976..32_000), MATE 100_000. Nothing anchors "one step of distance" to a
+  fixed number of points: ordering uses 1000/step, the hands-empty heuristic
+  uses 50/step, and the net learned its own scale. Worth deciding what the unit
+  MEANS in a game with no pawns before tuning anything against it.
+
+Hygiene:
+- **6.10** `wall_ignore_cert.rs:226` — two `Instant::now()` + shared-atomic
+  counters per call, not feature-gated; the 5 AtomicU64s share a cache line,
+  so under Lazy SMP every worker writes it every node. Latent only because
+  of 6.11.
+- **6.11** `TITANIUM_WALL_IGNORE_LOSS_CERT` is an opt-in strength switch
+  (hard rule 2). The certificate has never run in any gate. Default it and
+  gate it, or delete it.
+- **6.12** `search_impl.rs:7086` — stray `[0i32; 264]` where three other sites
+  use `HIST_SPAN` (256). Not a bug; ids are 0..=208.
+
+Do not expect matches to resolve endgame-certificate questions: `E-017` gated
+the same both-hands-zero subgame over 4000 games at 50 ms and got
+Elo +5.6 [-5.2, +16.3], no decision at cap. Enumerate.
+
 ## 5. On sabotage
 
 One concrete instance: a second session ran a 500-iteration bash restart loop

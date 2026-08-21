@@ -20,6 +20,18 @@ budget and require the SEARCH to diverge. Two builds of the same logic produce
 the same node counts and scores; two different engines do not.
 
   py -3.12 tools/binary_match/verify_binaries_differ.py A.exe B.exe
+
+BUDGET IS TIME (`go <ms>`), so read the answer accordingly:
+
+  "diverged"  => the two binaries behave differently under a clock. For a
+                 LOGIC change that is the proof you want. For a pure SPEED
+                 change it is trivially true and proves nothing -- a faster
+                 engine reaches more nodes in the same milliseconds.
+  "identical" => same logic AND same speed.
+
+To ask "did this change what the search DECIDES", do not use this tool. Use
+gate.py: at its fixed 3000-node budget both sides search the same nodes, so
+equal nodes/move means the decisions are unchanged.
 """
 from __future__ import annotations
 
