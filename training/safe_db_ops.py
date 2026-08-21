@@ -275,10 +275,72 @@ def checkpoint_or_die(db_path: str | Path, *, label: str = "") -> int:
     return int(checkpointed)
 
 
-def preflight_canonical(*db_paths: str | Path) -> None:
+def preflight_canonical(*db_paths: str | Path, cache_dir: str | Path | None = None) -> None:
     """Run every start-of-run data guard. Cheap; call it before any stage."""
     for db in db_paths:
         assert_no_orphaned_wal(db)
         pages = checkpoint_or_die(db)
         if pages > 0:
             print(f"[preflight] checkpointed {pages:,} pages into {Path(db).name}")
+    if cache_dir is not None:
+        rows = assert_cache_consistent(cache_dir)
+        if rows:
+            print(f"[preflight] feature cache consistent: {rows:,} rows")
+
+
+# ─── Guard 7: The feature cache must agree with its own key index ────────
+#
+# CLAUDE.md rule 5 says: prove positions.bin / (FV_LEN*4) == len(
+# row_position_keys.npy) before resuming, because a mismatch is a failed
+# partial append -- and the wrong response to it (silently rebuilding) costs
+# ~25 minutes re-reading 1.9M positions, while the other wrong response
+# (training anyway) trains on rows whose keys point somewhere else.
+#
+# That rule lived only as prose. Prose is not a guard.
+
+def assert_cache_consistent(cache_dir: str | Path) -> int:
+    """Prove the cache's three views of its own size agree. Returns row count.
+
+    positions.bin is a flat float32 matrix; row_position_keys.npy names each
+    row; meta.json records how many there should be. A partial append leaves
+    positions.bin longer than the keys that were committed for it.
+    """
+    import json
+
+    d = Path(cache_dir)
+    meta_path = d / "meta.json"
+    if not meta_path.is_file():
+        return 0  # no cache yet is a legitimate state; the loop builds one
+    meta = json.loads(meta_path.read_text())
+    fv_len = int(meta["fv_len"])
+    n_meta = int(meta["n_total"])
+    size = (d / "positions.bin").stat().st_size
+    if size % (fv_len * 4) != 0:
+        raise SystemExit(
+            f"\n  REFUSING: {d.name}/positions.bin is {size:,} bytes, which is\n"
+            f"  not a whole number of {fv_len}-float rows. The last append was\n"
+            f"  interrupted mid-row.\n"
+            f"\n"
+            f"  Truncate to the last whole row that has a committed key. Do NOT\n"
+            f"  rebuild -- a full rebuild re-reads every position (~25 min) to\n"
+            f"  recover what truncation fixes in seconds.\n")
+    rows = size // (fv_len * 4)
+
+    import numpy as np
+
+    n_keys = len(np.load(d / "row_position_keys.npy", allow_pickle=True))
+    if not (rows == n_keys == n_meta):
+        raise SystemExit(
+            f"\n  REFUSING: {d.name} disagrees with itself.\n"
+            f"      positions.bin        {rows:,} rows\n"
+            f"      row_position_keys    {n_keys:,}\n"
+            f"      meta.json n_total    {n_meta:,}\n"
+            f"\n"
+            f"  A failed partial append. positions.bin is normally the LONGER\n"
+            f"  one: rows were written, then the keys for them never committed.\n"
+            f"  Truncate positions.bin to {min(rows, n_keys):,} rows.\n"
+            f"\n"
+            f"  Training on this cache would pair feature rows with the wrong\n"
+            f"  keys. Rebuilding it wastes ~25 minutes. Neither is what you\n"
+            f"  want; truncation is.\n")
+    return int(rows)

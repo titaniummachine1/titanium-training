@@ -1023,7 +1023,7 @@ def main() -> int:
     # import.
     from safe_db_ops import preflight_canonical
 
-    preflight_canonical(GAMES_DB, LABELS_DB)
+    preflight_canonical(GAMES_DB, LABELS_DB, cache_dir=RUN_DIR / "cache")
 
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
