@@ -21,7 +21,8 @@ from canonical_sampling import (  # noqa: E402
     OPENING_BUCKET_FRAC,
 )
 from db_import import LABELS_DB_PATH  # noqa: E402
-from label_weights import game_phase_from_record  # noqa: E402
+from label_weights import game_phase_from_packed, game_phase_from_record  # noqa: E402
+from no_json_in_the_data_path import is_packed  # noqa: E402
 from streaming_db_loader import sample_epoch_keys  # noqa: E402
 from streaming_val_split import split_streaming_epoch_keys  # noqa: E402
 
@@ -44,6 +45,20 @@ def _canonical_json_key(pos_key: str) -> str | None:
 
 
 def _phase_for_json_row(raw: Any) -> str:
+    """Phase of one stored position, whichever form it is stored in.
+
+    positions.position_data holds BOTH forms -- 24-byte packed and JSON -- and
+    the live readers (build_cache_from_labels_db, streaming_db_loader) sniff
+    which is which. This audit used to json.loads unconditionally and fall back
+    to "midgame" on failure, so every packed row silently counted as midgame.
+
+    That failure is invisible in the worst way: the audit still prints a full
+    phase distribution and the distribution is simply wrong, biased toward the
+    bucket it defaults to. An audit that cannot tell you it failed is worse than
+    one that crashes, so the packed form is decoded here rather than skipped.
+    """
+    if is_packed(raw):
+        return game_phase_from_packed(bytes(raw))
     rec = _json_load(raw)
     if rec is None:
         return "midgame"
