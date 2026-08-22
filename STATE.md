@@ -1,66 +1,15 @@
-# Where things stand — 2026-08-22 (read this first)
-
-Written so a fresh session loses nothing. Newest first.
-
-## DATA INCIDENT — resolved, guarded (2026-08-21/22)
-~7.6 GB of labels were lost when a live SQLite WAL was **renamed** aside
-(`labels_turso.db-wal.orphaned_2026-08-21`, 1.99M frames, checkpoint seq 0 --
-none of it ever reached the DB). Not recoverable: the database advanced ~20 h
-past it, so replaying would corrupt 17 GB. Preserved, not deleted, in
-`training/data/quarantine/wal_orphaned_2026-08-21/` with a full record.
-
-This was the SECOND WAL loss in two days (08-20: a deleted 16.5 GB WAL corrupted
-a 55 GB DB). `safe_db_ops.py` existed after the first one and still did not
-prevent the second, because:
-  1. it was UNTRACKED in git, and
-  2. NOTHING ON THE TRAINING PATH IMPORTED IT -- only
-     build_cache_from_labels_db did; flywheel_loop.py had no reference at all.
-
-Fixed (`1f95cdee`, `c5e36d61`): guards 4-7 added, and
-`flywheel_loop.main()` now runs `preflight_canonical(GAMES_DB, LABELS_DB,
-cache_dir=RUN_DIR/"cache")` before argparse, before any stage, no skip flag.
-  4. refuse any RENAME whose source or dest is a WAL (the 08-21 door)
-  5. refuse to start beside an orphaned WAL (open incident)
-  6. checkpoint a live WAL into its DB at start of run (bounds exposure)
-  7. prove positions.bin/(FV_LEN*4) == len(row_position_keys.npy) == n_total
-     -- CLAUDE.md rule 5, which until now existed only as prose
-VERIFIED CLEAN: cache 3,819,714 rows == keys == meta; both canonical DBs pass.
-
-## TRAINING — RUNNING (cycle 8, started 2026-08-22 01:30)
-    py -3.12 training/flywheel_loop.py --games-per-cycle 1500 --gen-nodes 3000
-Preflight passed (WAL guards + cache invariant). Progress:
-  generate  1500 games @ 3000 nodes            done ~02:18
-  cache     3,881,902 positions, failed 0, only 1.6% recomputed   done 02:18
-  train     2 epochs, val_loss 0.40818 (new best), 85 min          done 03:43
-  gauntlet  1000 games vs champion @ 10k nodes                     running
-Champion `9534c43053d1` (+88.5), patience 1/3.
-
-CURRENT TRAINING THROUGHPUT (cycle 8, trainer alone on the box):
-~1,145-1,615 pos/s, ~4-6 step/s, 14,406 steps/epoch, ~85 min for 2 epochs,
-~165 min/cycle. The 6,183/17,017 pos/s figures in the older memory note are
-from a SMALLER config and do not apply -- I compared against them, concluded
-training was 5x slow, and was wrong. Check the process list before blaming
-contention. The durable signal is `assert_training_dominated`'s RATIO, not any
-absolute pos/s.
-
-WATCH: val_loss hit a new best while the gauntlet opened at 0.346 (recovering
-to ~0.43 by game 58). That is the documented "training improves eval but
-weakens play" shape. Too early to conclude at n<100.
-
-Leave `training/runs/flywheel/engine_netbranch.exe` (Aug 18) PINNED.
-
-## In flight RIGHT NOW
-- **`perf/qsearch-no-reflood`** — three BEHAVIOUR-PRESERVING speedups awaiting a
-  batch gate when the box frees (the gauntlet has it now). All verified by
-  fixed-depth node parity, which is load-independent: identical counts, moves
-  and scores on three wall-heavy lines (2984 / 15815 / 2361).
-    `0e801f9` 6.7 qsearch stops rebuilding the pre-wall distance field
-    `1b54ba7` 6.2 loop-invariant pre_d0/pre_d1 hoisted out of the move loop
-    `01175cc` 6.3 the parallel cat_heats array deleted
-  Gate all three together; none can change decisions, so a loss is bisectable.
+## In flight RIGHT NOW (2026-08-22 15:21)
+- **Cycle 8 gauntlet running** — the FIRST cycle seeded from the champion after
+  the 5b.3 fix. Watch `training/runs/flywheel/loop.log`.
+  PREDICTION MADE BEFORE THE RESULT: `gate_elo ~= seed - champion`, so with a
+  +92.5 seed instead of +31.3 this should land NEAR 0, not -61. If it lands at
+  -61 anyway the seed was not the cause and backlog 5b.3 is WRONG.
+- **Three unmerged engine branches, each needs `gate.py`:**
+    `perf/qsearch-no-reflood`  6.7+6.2+6.3, node-parity verified, gate together
+    `perf/tm-increment`        increment TM + 250ms transport margin
+    `perf/ponder-lazy-smp`     pondering was DEAD above 1 thread; 4t = 2.9x
   Command: `py -3.12 tools/binary_match/gate.py CANDIDATE.exe BASELINE.exe`
-- **`diag/after-cat-refresh`** — instrumentation only, kept as the record for
-  the 6.9 resolution. Not for merging.
+  The box must be FREE — a timed gate on a busy box measures the box.
 
 ## Merged to main (2026-08-21)
 - `286c4c4` **6.15 eval score bands** — proven now outranks guessed, enforced by

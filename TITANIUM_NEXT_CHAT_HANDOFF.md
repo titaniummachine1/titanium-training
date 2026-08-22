@@ -1,6 +1,115 @@
+# READ THIS FIRST — session of 2026-08-21/22
+
+Everything below the horizontal rule is from 2026-07-19 and is NOT current.
+Read in this order: **STATE.md** (what is in flight), this section, then
+`TRAINING_RESET_BACKLOG.md` Phases 5b/6/7/8, then `LEDGER.md` T-001..T-003.
+
+## Engine: main is `4bc103c`-lineage, green, 365 lib tests
+
+MERGED AND GATED this session:
+| what | gates | verdict |
+|---|---|---|
+| Tablebase out of live search | 3000n 0.499 / 10ms 0.500 | NEUTRAL, cleanup (T-001) |
+| Eval score bands, proven > guessed | 3000n 0.5050 / 10ms 0.5210 | positive, NOT proven; merged on correctness (T-002) |
+| Wall-ignorance certificate ON | 3000n 0.4920 / 10ms **0.3820** | **-118 Elo, REJECTED** (T-003) |
+| That certificate REMOVED | pooled 0.4958 / 2000 games | NEUTRAL, merged |
+
+REJECTED with mechanisms (do not retry — see backlog):
+lazy move selection (-4.3%), packed-key sort_unstable (-0.5%), RFP margin 60
+(0.4815) and 140 (0.4895) => **100*depth is a local optimum**.
+
+## UNMERGED BRANCHES, all need a gate on a free box
+
+    perf/qsearch-no-reflood   6.7 + 6.2 + 6.3, behaviour-preserving, node-parity
+                              verified (2984/15815/2361 identical). Gate the
+                              three together; a loss is bisectable.
+    perf/tm-increment         increment-aware time management + transport margin
+    perf/ponder-lazy-smp      THE BIG ONE, see below
+
+Gate with: `py -3.12 tools/binary_match/gate.py CANDIDATE.exe BASELINE.exe`
+Two args, no flags. Runs 3000 nodes AND 10 ms, 1000 games each, prints per-ply
+speed telemetry, and refuses to report anything it cannot prove.
+
+## PONDERING WAS DEAD ABOVE ONE THREAD (biggest find of the session)
+
+    main, --threads 1 : ponderNodes 3,985,728    works
+    main, --threads 2 : ponderNodes       218    NOTHING
+    main, --threads 4 : ponderNodes       216    NOTHING
+
+The ponder loop called `search.think()` while the real search went through
+`think_with_threads`. Above one thread the timed search installs a shared TT and
+Lazy SMP runtime; the bare `think()` then returns instantly. Fixed on
+`perf/ponder-lazy-smp`: 1 thread unchanged, 2 threads 1.7x, 4 threads 2.9x.
+The gated ponder Elo gain is NOT in question — the harness defaults to
+`--engine-threads 1`, the path that works.
+
+Also: `ponderhit`/`movemiss` are NOT broken. The docs said `TIME_MS`, the parser
+takes SECONDS. `ponderhit 800` asked for a 13-minute search. Docs fixed and the
+mistake now refuses loudly.
+
+ARENA READINESS: `TITANIUM_PONDERING` defaults ON. The session ponders itself
+after every bestmove — probes for the opponent's likely reply, ponders the
+speculative child, detects the hit on its own. No ponder protocol needed.
+
+## TRAINING: two real bugs found and fixed, one gate pending
+
+THE DECLINE: candidates went -16.7, -17.4, -36.3, -64.7 Elo over four cycles.
+Cause was NOT the net. `--patience` seeds each cycle from the previous FAILED
+candidate, and the pool had RETIRED that candidate at +31.3 against a +92.5
+champion. Roughly `gate_elo ~= seed_rating - champion_rating`.
+
+FIXED:
+  * `ladder.keep_trying` refuses to seed from a candidate more than
+    MAX_SEED_DEFICIT (25 Elo) below the champion. 25 tests.
+  * `decline_guard.py` HALTS the loop on 3 consecutive strictly-declining
+    gate_elo totalling >=25 Elo. 8 tests. Fires on the real history.
+  * `safe_db_ops` guards 4-7 + `preflight_canonical` wired into
+    `flywheel_loop.main()` before argparse. Caught a real crash recovery.
+
+PENDING RIGHT NOW: cycle 8's gauntlet, the FIRST seeded from the champion.
+PREDICTION MADE BEFORE THE RESULT: if the seed model is right this lands near
+0, not -61. If it lands near -61 anyway, the seed was NOT the cause and the
+backlog entry 5b.3 is wrong — look elsewhere.
+
+## THE UNFIXED ROOT CAUSE — 5b.0, highest value item on the board
+
+`build_cache_from_labels_db.py --exclude-sources` is a hand-maintained DENYLIST
+whose own docstring says it "excludes every source that is NOT a game outcome".
+It misses every `*_search` source. ~42% of surviving labels are model opinion,
+including `titanium_champion_search` — THE CHAMPION'S OWN SEARCH OUTPUT. A
+student fitting its teacher converges toward the teacher and never past it.
+FIX: invert to an ALLOWLIST of `*_outcome`, which is self-maintaining and fails
+CLOSED. NEEDS A HUMAN DECISION: it changes what the net trains on and needs a
+fresh cache or `--force --rebuild-features` (~25 min) for a clean test.
+
+Independent confirmation from a different direction: when
+`titanium_champion_search` claims |eval| > 0.99 it is right ~65% of the time,
+and BELOW CHANCE in the opening. That label source should not be training data.
+
+## METHOD LESSONS THAT COST REAL TIME THIS SESSION
+
+1. **Run BOTH gates.** The wall-ignorance certificate looked harmless at fixed
+   nodes (0.4920) and was -118 Elo on the clock. Node-equalised hides cost;
+   time-equalised hides decision changes.
+2. **Read the per-ply telemetry, never just score_a.** A 0.50 with an
+   `A/B engine_ms` of 1.04 is a regression n=1000 cannot see.
+3. **Measure the fire rate BEFORE gating.** RFP prunes 36.8% of ALL nodes (I
+   predicted ~0). The certificate fired 4 times in 1,059,979 calls.
+4. **`bench-instrument` overstates small hot loops.** `order_sort` read 10.03%;
+   replacing that sort moved end-to-end speed -0.5%. Confirm profile rankings
+   with an A/B gate before spending a day.
+5. **`verify_binaries_differ` uses a TIME budget.** "Diverged" is trivially true
+   for a speed-only change. For "did decisions change", use the node gate.
+6. **Never let uncommitted edits ride a `git checkout`.** It happened again.
+7. **UNITS ARE A SYSTEMIC PROBLEM HERE**: centipawns anchored to nothing,
+   `TIME_MS` that means seconds, `--fixed-nodes` that once parsed as a float and
+   became a silent 4-second search. Check the unit before trusting a constant.
+
+---
+
 # Titanium v17 — fresh-chat handoff
 
-Last updated: 2026-07-18 (cache+SMP closed; baseline frozen for strength work)
+Last updated: 2026-07-19 (owner locks: state separation + pre-training gate; champion soft-relabel live; CAT frozen; Exp A waiting GATED; ACE Phase 0 / QBR REJECT)
 
 This file is the **only canonical source of truth** for resuming engine work.
 Read it before running an experiment or changing a search flag. Update this
@@ -30,16 +139,27 @@ rejected work, parked ideas, and uncommitted state.
 
 In `engine`, leave unrelated dirty files alone if present. Do not clean, reset,
 delete, stage, or commit unrelated work. External QBR LMR references are
-archived under `research/qbr_lmr/` (not inside `engine/`). Do not copy them
-into the Titanium crate until an isolated LMR experiment is opened.
+archived under `research/qbr_lmr/` (not inside `engine/`). QBR LMR SPRT
+**REJECT** — keep disabled; do not treat Downloads/`research/qbr_lmr/search.rs`
+as ACE search-mode source.
 
 ## Cursor: start here
 
 **Baseline frozen for strength work (2026-07-18):** Cache A/B/C/D + LazySMP
 ownership/scaling + TT 1t/8t instrument are **closed with evidence**. Do not
-mix SMP redesign or further cache sizing into Elo experiments. Next strength
-candidate when opened: **QBR LMR** (`research/qbr_lmr/`) as a single-variable
-A/B against this baseline (SPRT thresholds decided before the gate).
+mix SMP redesign or further cache sizing into Elo experiments. **QBR LMR**
+(`research/qbr_lmr/`) ran as a single-variable A/B and **REJECT** (SPRT H0).
+Next: **ACE M1 search-policy ablation** (`research/ace_search_mode/`) — Phase 0
+**measure before more search code** (tracks 1–5 + Track 2b why-diagnostics;
+smoke NPS/depth ≠ strength); not Elo; not “ACE engine vs Titanium.” CAT v7: **frozen feature generator.** Relabel: champion teacher only, selective
+elevation, Ishtar untouched. Fresh NNUE: **blocked** until pre-training gate
+passes (teacher consistency / position validity / label migration sanity /
+feature completeness — no silent zero planes). **Experiment A ordering-only =
+waiting (GATED)** until data transition is stable; no search wiring. Prove
+signal improves ordering before anything that changes the tree. Docs locked in
+`research/cat_v7/IMPLEMENTATION_BRIEF.md`; **no wiring yet.** ACE Phase 0 can
+run in parallel. **Do not** mix CAT ordering into ACE 2×2. QBR REJECT unchanged;
+keep CAT v7 separate from ACE.
 
 **Cache cleanup — LOCKED (2026-07-18):** Do not reopen sizing experiments.
 Evidence closed the phase:
@@ -60,14 +180,14 @@ have been memory pressure; re-measure now that helpers are thin.
 `--full` startpos, workers paused. Artifact:
 `artifacts/lazysmp_post_cache_scaling.jsonl`.
 
-| T | RSS MB | NPS | speedup | eff% | main nodes | helper% | depth |
-| -: | -----: | --: | ------: | ---: | ---------: | ------: | ----: |
-| 1 | 68.6 | 199k | 1.00 | 100 | 3.0M | 0 | 15 |
-| 2 | 111.9 | 289k | 1.46 | 73 | 2.6M | 39 | 15 |
-| 4 | 113.3 | 444k | 2.24 | 56 | 2.3M | 65 | 15 |
-| 8 | 116.1 | 530k | 2.67 | 33 | 1.4M | 83 | 14 |
+|   T | RSS MB |  NPS | speedup | eff% | main nodes | helper% | depth |
+| --: | -----: | ---: | ------: | ---: | ---------: | ------: | ----: |
+|   1 |   68.6 | 199k |    1.00 |  100 |       3.0M |       0 |    15 |
+|   2 |  111.9 | 289k |    1.46 |   73 |       2.6M |      39 |    15 |
+|   4 |  113.3 | 444k |    2.24 |   56 |       2.3M |      65 |    15 |
+|   8 |  116.1 | 530k |    2.67 |   33 |       1.4M |      83 |    14 |
 
-Interpretation: helpers *do* produce work (helper% 0→83), RSS no longer explodes
+Interpretation: helpers _do_ produce work (helper% 0→83), RSS no longer explodes
 with threads (~69→116 MB, not hundreds). Scaling is **useful but contention-limited**
 (4t ~2.2×, 8t ~2.7×, efficiency falls). Remaining bottleneck looks like SMP
 coordination / shared TT, not duplicated knowledge caches.
@@ -76,25 +196,32 @@ coordination / shared TT, not duplicated knowledge caches.
 Artifact: `artifacts/lazysmp_tt_1t_vs_8t.jsonl`. Caveat: TT counters are
 **thread-local (main only)**; 8t absolute probe counts undercount helpers.
 
-| | 1t | 8t |
-| --- | ---: | ---: |
-| NPS (instr) | 151k | 361k |
-| TT hit % | 3.4 | **6.4** |
-| cutoff % of probes | 1.9 | **3.9** |
-| cutoff % of hits | 54 | 60 |
-| store/probe % | 3.7 | 3.5 |
+|                    |   1t |      8t |
+| ------------------ | ---: | ------: |
+| NPS (instr)        | 151k |    361k |
+| TT hit %           |  3.4 | **6.4** |
+| cutoff % of probes |  1.9 | **3.9** |
+| cutoff % of hits   |   54 |      60 |
+| store/probe %      |  3.7 |     3.5 |
 
 Main-thread TT hit/cutoff do **not** collapse at 8t → leans **B** (TT healthy
 enough; plateau = LazySMP diminishing returns / coordination). Optional later:
 aggregate TT across helpers.
 
-**NEXT — QBR LMR single-variable Elo experiment (architecture phase closed):**
-External QBR LMR (tight shortest-path-edge walls never reduced + verified
-re-search) claims SPRT Elo **+55** @50ms. Sources under `research/qbr_lmr/`.
-Frozen A/B baseline (do not change during the gate):
+**QBR LMR — REJECT (SPRT H0, 2026-07-18):**
+Valid run `tools/binary_match/runs/qbr_lmr_sprt_20260718_214311/` (1t, 50ms/move,
+Elo0=0, Elo1=+10). Result: **n=2000**, B score **0.463** (~**−26 Elo**),
+LLR **−5.09** ≤ −2.94 → accept H0 (no gain). Do not merge QBR LMR as default.
+Flag `titanium-v17-qbr-lmr` stays as a regression switch only. First attempt
+`qbr_lmr_sprt_20260718_213857` INVALID (session flag missing → legacy minimax).
+Prior +55 Elo claim not reproduced. Keep QBR disabled. **Next:** ACE M1 Phase 0
+metrics (node efficiency / reduction profile / why-diagnostics / leaf quality /
+root agreement). Smoke NPS/depth is **not** strength evidence. No CAT v7 during
+Phase 0; no Elo until metrics; next after metrics is locked 2×2 isolation, not
+CAT polish.
 
 ```text
-Baseline (locked):
+Baseline (locked — do not change during gate):
   cache architecture: locked
   LazySMP: locked
   TT: unchanged
@@ -103,18 +230,196 @@ Baseline (locked):
   dist: inline-16
 ```
 
-Avoid implementation drift. Before any strength games:
+```text
+Hypothesis:
+  H0: Elo difference <= 0
+  H1: Elo difference >= +10
 
-1. **Exact change only:** QBR LMR path on/off; no cleanup, move-order, or
-   pruning-parameter bundles in the same commit.
-2. **Declare SPRT first** (before seeing results): target Elo gain, accepted
-   loss threshold, draw handling, game-count / confidence boundaries.
-3. **Mechanical checks:** perft unchanged if applicable; search correctness;
-   no unexpected node explosion (instrument reduce / re-search rates).
-4. **A/B run:** same binary except LMR, same hardware, same TC, enough games
-   for the pre-declared SPRT boundary.
+SPRT (LOCKED 2026-07-18):
+  Elo0: 0
+  Elo1: +10
+  alpha/beta: 0.05 / 0.05
+  draw ratio: estimate from recent Titanium matches (no mid-run refit)
+  TC: 50ms/move
+  threads: 1
+  hash: baseline unchanged
+  openings: randomized/paired like recent gates
+  A: titanium-v17
+  B: titanium-v17-qbr-lmr
+```
 
-This phase is controlled search-quality experimentation, not architecture repair.
+```text
+Port scope ONLY:
+  tight-edge wall moves → different reduction
+  verified re-search on fail-high
+
+OUT OF SCOPE (same commit/binary):
+  move ordering, CAT, NNUE, pruning knobs, TT, cleanup/refactor,
+  probable-walls tier
+```
+
+```text
+Pre-game instrumentation (record A vs B):
+  nodes, NPS, depth,
+  LMR reductions, LMR re-searches,
+  cutoffs after reduced searches
+```
+
+Match protocol: same machine, threads, hash, TC; baseline binary unchanged;
+only variable = QBR LMR. Watch reduction count + re-search rate (aggressive LMR
+can look faster while losing Elo).
+
+**ACE claims — verify separately (orthogonal):** see `research/ace_claims/`.
+Do not mix into QBR LMR. Split evidence: (1) Ishtar label accuracy needs
+held-out best-move/policy/value definition; (2) 3.1–3.2M NPS needs CPU /
+threads / clock / depth@1s before any Titanium comparison; (3) “CAT slows
+things down” is an A/B on NPS+depth+Elo. CAT-as-NNUE-features is a separate
+train A/B/C, not a storage decision.
+
+**FROZEN (generator) — CAT v7 research feature generator:** see
+`research/cat_v7/` + authoritative `research/cat_v7/IMPLEMENTATION_BRIEF.md`.
+Code: `engine/src/cat/v7/` (`build_cat_v7`). **Path-primary + additive visit
+refinement locked:** ranks `[8,6,4,2]` → `path_p1`/`path_p2`/`conflict_path`
+(0..8 / 0..8 / 0..16); visits are a low-amplitude additive correction only
+(`PATH_UNIT=16`, `VISIT_CORRECTION_MAX=16`, ~6.25% of peak primary) — never a
+path multiplier. Normalize-after-combine: refine plane 4 first, then max-norm.
+
+```text
+CAT v7 — frozen feature generator
+Experiment A — waiting, no search wiring
+Relabel — champion teacher only, selective elevation, Ishtar untouched
+Fresh NNUE — blocked until dataset gate passes
+```
+
+**Failure modes avoided:** `old NNUE + new CAT -> feature mismatch`;
+`CAT-trained search + CAT-trained NNUE -> feedback loop`.
+**Exp A stays gated** until data transition is stable (no measuring moving targets).
+
+**Helpers done (15/15)** — leave helper layer. **Experiment A — ordering-only =
+waiting (GATED)** (before CAT→NNUE; not LMR). Narrow question: Does CAT v7
+contain useful move-ordering information independent of changing the search
+algorithm? Protocol: baseline `titanium-v17` (same TT, history, killers,
+pruning, LMR, qsearch, TC); candidate:
+
+```text
+baseline_score = existing_move_order_score
+candidate_score = existing_move_order_score + cat_order_bucket(move)
+```
+
+**Forbidden in Exp A:** CAT in evaluation; LMR; CAT-based pruning; CAT-driven
+move deletion; NNUE feature changes.
+
+**Result interpretation:** fewer nodes → ordering signal useful; same nodes +
+overhead → signal weak; worse nodes → misleading or too expensive.
+
+**Discipline:** Prove signal improves ordering before anything that changes the
+tree. After A positive → Experiment B (Titanium/ACE pruning × CAT ordering
+matrix; LMR last). **Frozen pipeline + invariant:** CAT may inform NNUE; NNUE
+may inform evaluation; CAT must not be trained from search already modified by
+CAT. Full diagram in `research/cat_v7/IMPLEMENTATION_BRIEF.md`.
+**NNUE lock:** Experiment A comes **before** CAT v7 is fed into NNUE. Fresh train
+on cleaned/relabeled data — **not** fine-tune of old-CAT net. Two problems:
+(1) feature mismatch (old-CAT weights vs new planes); (2) dataset contamination
+(invalid/dead/illegal positions). Scientific split: NNUE learns static info;
+search heuristics use CAT separately; do not train CAT-v7 NNUE and immediately
+let CAT control ordering/LMR. Wall scalar reminder: `wall_attention = max(...)`
+— max not average; crack max not additive (`max(direct, crack>>1)`). Helper
+`cat/v7/wall_scalar.rs` still **not** wired. **No wiring yet** — docs lock only.
+ACE Phase 0 parallel OK. **Do not** mix CAT ordering into ACE 2×2. QBR REJECT
+unchanged; separate from ACE. No micro-opts in baseline — measure first.
+
+**Champion soft-relabel (live — selective elevation, not full rebuild):**
+```text
+already champion-labelled: claustro_nn ~655k
+remaining: ~198k weaker-source → champion soft labels
+```
+Selective elevation of weaker sources — **not** a full dataset rebuild. Invariants:
+champion ONNX teacher fixed; old weaker labels not final; Ishtar untouched; CAT v7
+metadata may attach without affecting labels.
+
+**Pre-training gate (4 essentials — fresh NNUE blocked until all pass):**
+1. **Teacher consistency** — every shard same champion model/version/hash
+2. **Position validity** — legal boards only; legal move masks match training engine version
+3. **Label migration sanity** — old vs champion distributions; large systematic shifts, not just mean score
+4. **Feature completeness** — CAT metadata frozen v7 schema; missing planes must **NOT** silently become zeros
+
+Note: ~198k remaining is important cleanup; after elevation → better foundation
+than fine-tuning current net. Exp A remains **waiting (GATED)** until data
+transition is stable; no engine wiring; do not restart relabel from docs.
+
+**OPEN — ACE M1 search-policy ablation:** see `research/ace_search_mode/`.
+**Question:** Are ACE's search decisions better than Titanium's heuristic stack?
+(Not ACE engine vs Titanium.)
+
+```text
+Titanium v17:  CAT ordering/LMR, SF history, qsearch, lazy_topn, normal reductions
+ACE M1:        Titanium infra + ACE LMP + ACE RFP + ACE LMR path; else stripped
+```
+
+Flag `titanium-v17-ace-search` via `TitaniumSearch::grafted` (not `grafted_v17`);
+CAT / QBR / SF-history / qsearch / lazy_topn / race2pv / EME off; ACE LMP+RFP
+on. Config: `engine/src/titanium/research/ace_search/`. Decision ref:
+`engines/ace/src/search.rs`. Smoke (**not strength evidence**): v17 ~58k n
+d10 ~138k NPS vs ACE ~48k n d9 ~153k NPS — different search shape only;
+open interpretations: prunes well / cuts too hard / v17 spends nodes on better
+ordering. Phase 0 decides.
+
+**Phase 0 (now):** measure before more search code — (1) node efficiency
+(nodes→same depth / same PV), (2) reduction profile (esp. reductions/node),
+(2b) why-diagnostics (branching-by-ply, fail-high-by-depth, re-search %, TT
+exact/lower/upper, PV stability, root move entropy — *why* not just Elo),
+(3) leaf quality / horizon (final depth, PV stability, score swing N→N+1,
+best-move flips; cross-link root entropy), (4) root agreement ~100 tactical /
+100 mid / 100 end, (5) no CAT v7 merge. No Elo until metrics.
+
+**Phase 0.5 (after metrics):** locked 2×2 — not CAT polish:
+
+|                      | Titanium ordering              | ACE ordering           |
+| -------------------- | ------------------------------ | ---------------------- |
+| Titanium pruning     | v17 baseline                   | ACE ordering graft     |
+| ACE pruning          | Titanium ordering + ACE pruning | ACE M1                |
+
+```text
+                 Ordering
+              Titanium      ACE
+Pruning
+Titanium      Baseline      Ordering only
+ACE           Pruning only  Full ACE policy
+```
+
+Isolates ordering contribution, pruning contribution, interaction.
+
+**CAT v7 sequencing:** **frozen generator, no tuning** (search production unchanged).
+**Helpers 15/15 done.** **Experiment A ordering-only = waiting (GATED).**
+Old NNUE not reused; clean relabel planned. Authoritative order: (1) freeze CAT
+v7 generator (done), (2) **Experiment A ordering-only (waiting / GATED)**,
+(3) clean + relabel + **fresh NNUE from scratch**, (4) validate NNUE alone (no
+CAT search influence), (5) expose CAT v7 planes + A/B feature variants,
+(6) Experiment B Titanium/ACE pruning × CAT ordering matrix; LMR last — only if
+A works. **Discipline:** Prove signal improves ordering before anything that
+changes the tree. Scientific split: NNUE static vs CAT search heuristics; measure
+cooperation later. Invariant: CAT may inform NNUE; NNUE may inform evaluation;
+CAT must not be trained from search already modified by CAT. Search still
+unwired until Experiment A is opened (docs lock only). Do not enable
+CAT→ordering→visits→CAT feedback until raw signal proves itself. ACE Phase 0 can
+run in parallel. **Do not** mix CAT ordering into ACE 2×2 — ACE attribution stays
+clean. See `research/cat_v7/IMPLEMENTATION_BRIEF.md` § Experiment A + NNUE/dataset
+order. **QBR REJECT unchanged** (keep disabled). Downloads /
+`research/qbr_lmr/search.rs` are QBR archive — not ACE mode source.
+
+```text
+QBR REJECT → ACE M1 Phase 0 (tracks + why-diagnostics) → interpret
+  → Phase 0.5 2×2 (v17 baseline | ACE ordering graft /
+                   Ti order+ACE prune | ACE M1)
+  → CAT Experiment A ordering-only (waiting / GATED) — before CAT→NNUE
+  → clean/relabel + fresh NNUE from scratch → validate NNUE alone
+  → expose CAT v7 planes / A/B → Experiment B matrix; LMR last if A works
+ACE Phase 0 ∥ CAT frozen generator; do NOT mix CAT ordering into ACE 2×2
+CAT v7: frozen generator, no tuning; Exp A waiting (GATED);
+  search production unchanged; old NNUE not reused; clean relabel planned
+```
+
+This phase is controlled search-policy experimentation, not architecture repair.
 
 **Broke-side gate — KEEP (owner, 2026-07-17):** Adaptive stage 1 finished
 100/100 games (`broke_side_adaptive_20260717_202318`). Combined **53–47**
@@ -146,19 +451,19 @@ the candidate. Engine `main` was fast-forwarded to `2dad1f0`.
 
 **Validation queue (check each vs prior accepted parent):**
 
-| #   | Candidate                                | Parent (B) | Gate          | Status                                             |
-| --- | ---------------------------------------- | ---------- | ------------- | -------------------------------------------------- |
-| 1   | `e0d47d3` broke-side                     | `835c9dd`  | 100g adaptive | **KEEP** (owner, 53–47)                            |
-| 2   | `18ea1fb` jump-aware                     | `e0d47d3`  | 100g adaptive | **KEEP** (owner, 54–46)                            |
-| 3   | `23365c8` O1 race_tbl dedupe             | `18ea1fb`  | 100g adaptive | **REJECT** (42–50 at 92/100, ~−30 Elo)             |
-| 4   | `cf4c4f2` jump pre-prune                 | `18ea1fb`  | 100g adaptive | **REJECT** (~18.8% at 88g, stopped)                |
-| 5   | `06e046b` jump whole-eval                | `18ea1fb`  | 100g adaptive | **REJECT** (local 7–17; midgame features ≠ tempo)  |
-| 6   | `cfd1c63` dense hist + 8-bit TT depth    | `18ea1fb`  | 112g adaptive | interim KEEP (57–55) — superseded by full dense KEEP |
-| 7   | `2dad1f0` full dense IDs (no conversion) | `18ea1fb`  | 100g adaptive | **KEEP (owner, 54–46)**                            |
-| 8   | O2 sudden-death TM (`go rem` + stability)| `a1cdeee`  | 100g 60s      | **KEEP (owner, ~58% WR)**                          |
-| 9   | O2b LengthBound → TM                     | TM KEEP    | typed + wired | **landed** (geom min; max via C1)                 |
-| 10  | C1 `certify()` → RaceBound + LengthBound | O2b        | API + TM wire | **ACCEPT** (owner; hot-path certify DENIED; not timeouts) |
-| 11  | C2 `wall_ignore` loss cert measure     | C1         | stats first   | **PARKED/ISOLATED** (0% decisive on openings; unit fails; no Elo) |
+| #   | Candidate                                 | Parent (B) | Gate          | Status                                                            |
+| --- | ----------------------------------------- | ---------- | ------------- | ----------------------------------------------------------------- |
+| 1   | `e0d47d3` broke-side                      | `835c9dd`  | 100g adaptive | **KEEP** (owner, 53–47)                                           |
+| 2   | `18ea1fb` jump-aware                      | `e0d47d3`  | 100g adaptive | **KEEP** (owner, 54–46)                                           |
+| 3   | `23365c8` O1 race_tbl dedupe              | `18ea1fb`  | 100g adaptive | **REJECT** (42–50 at 92/100, ~−30 Elo)                            |
+| 4   | `cf4c4f2` jump pre-prune                  | `18ea1fb`  | 100g adaptive | **REJECT** (~18.8% at 88g, stopped)                               |
+| 5   | `06e046b` jump whole-eval                 | `18ea1fb`  | 100g adaptive | **REJECT** (local 7–17; midgame features ≠ tempo)                 |
+| 6   | `cfd1c63` dense hist + 8-bit TT depth     | `18ea1fb`  | 112g adaptive | interim KEEP (57–55) — superseded by full dense KEEP              |
+| 7   | `2dad1f0` full dense IDs (no conversion)  | `18ea1fb`  | 100g adaptive | **KEEP (owner, 54–46)**                                           |
+| 8   | O2 sudden-death TM (`go rem` + stability) | `a1cdeee`  | 100g 60s      | **KEEP (owner, ~58% WR)**                                         |
+| 9   | O2b LengthBound → TM                      | TM KEEP    | typed + wired | **landed** (geom min; max via C1)                                 |
+| 10  | C1 `certify()` → RaceBound + LengthBound  | O2b        | API + TM wire | **ACCEPT** (owner; hot-path certify DENIED; not timeouts)         |
+| 11  | C2 `wall_ignore` loss cert measure        | C1         | stats first   | **PARKED/ISOLATED** (0% decisive on openings; unit fails; no Elo) |
 
 Harness for binary TM: `parallel_engine_match.py --tm-sched-a` (Claustrophobia openings).
 Adaptive oracle gates: `run_broke_side_adaptive.ps1 -RunLabel <name> -CandidateSha … -BaselineSha …`
@@ -243,8 +548,11 @@ jumps; using it for jump-aware would be wrong. Match harness now stores `moves`
 5. **C2** Measure `wall_ignore` loss cert — **PARKED/ISOLATED** (opening
    measure 0% decisive; some unit tests failing; no Elo enable). Default OFF.
 6. **S1** Move ordering from race ETA / tempo margin — deferred while flywheel runs.
-7. **S2** LMR/extensions on race-critical positions — prefer **NEXT QBR LMR**
-   (`research/qbr_lmr/`) over inventing new knobs; open only after LazySMP scaling.
+7. **S2** LMR/extensions on race-critical positions — QBR LMR **REJECT**
+   (SPRT H0); next is **ACE M1 Phase 0 metrics** (`research/ace_search_mode/`),
+   tracks + why-diagnostics; then locked 2×2 — not CAT polish / new LMR knobs.
+   Smoke NPS/depth ≠ strength. CAT v7: frozen generator, no tuning; Exp A waiting
+   (GATED); search production unchanged; old NNUE not reused; clean relabel planned.
 8. **N1/N2** NNUE features from oracle (ETA, margin, corridor) — long cycle.
 9. **F1/F2** Whole-game flamegraphs; optimize CAT heat / eval only with evidence
    (CAT was ~11–17% exclusive; race ≈ 0%; 1t NPS ~200k on current builds).
@@ -411,13 +719,14 @@ Owner Downloads originals (optional mirrors):
 The full `search.rs` overlaps many Titanium features (predictive stop, history,
 LMR, LMP, CMH, RFP, …). Do **not** reimplement by name.
 
-**Update (2026-07-18):** tight-edge + verified re-search LMR is the **next**
-isolated strength experiment (Cursor start-here / S2), with claimed SPRT Elo +55
-@50ms. Earlier “probable-wall/LMR not a port candidate” is superseded for that
-slice only. WALLQ-TC leaf correction remains parked separately (costly).
+**Update (2026-07-18):** QBR LMR tight-edge + verified re-search ran SPRT and
+**REJECT** (H0; see Cursor start-here). WALLQ-TC leaf correction remains parked
+separately (costly). Downloads / `research/qbr_lmr/search.rs` stay QBR archive
+only — not the ACE search-mode source (`engines/ace/src/search.rs`).
 
-Do not copy WALLQ-TC. Cache/LazySMP baseline is frozen; open QBR LMR only as a
-single-variable A/B with SPRT declared before games.
+Do not copy WALLQ-TC. Cache/LazySMP baseline is frozen. Next experiment is ACE
+M1 Phase 0 metrics (tracks + why-diagnostics; smoke ≠ strength), not a QBR
+retry and not CAT v7 before the 2×2.
 
 ## Search-file review update (2026-07-16)
 
@@ -444,8 +753,9 @@ measured:
    time-loss counts. It must not alter fixed-depth search.
 
 The time-bank idea is from this downloaded alpha-beta `search.rs`, not from
-Claustrophobia. QBR LMR (tight edges + verified re-search) is tracked under
-`research/qbr_lmr/` and Cursor start-here — not as an immediate port.
+Claustrophobia. QBR LMR (tight edges + verified re-search) is archived under
+`research/qbr_lmr/` — SPRT **REJECT**; next is ACE M1 Phase 0 metrics (incl.
+why-diagnostics), then locked 2×2 before CAT v7.
 
 ## Claustrophobia findings — training research, not a production port
 
@@ -941,7 +1251,8 @@ Still to do later:
 
 - Canonical handoff (this file only for task queues): `TITANIUM_NEXT_CHAT_HANDOFF.md`
 - Historical detailed log: `OVERNIGHT_ENGINE_HANDOFF.md` (non-canonical)
-- NEXT QBR LMR reference: `research/qbr_lmr/` (isolated Elo gate; baseline frozen)
+- QBR LMR archive (REJECT): `research/qbr_lmr/`
+- ACE M1 search-policy ablation (OPEN, Phase 0 metrics): `research/ace_search_mode/`
 - Search benchmark: `engine\src\bin\search_bench.rs`
 - Broke-side / flamegraph helpers: `tools\profile_tt_per_think\`
 - Current benchmark positions: `startpos`, `c3h-midgame`, `wall-maze`,

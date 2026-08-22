@@ -212,6 +212,34 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   (or single-teacher), not a pooled mean. That is the concrete form of "provenance
   must be first class".
 
+### Phase 8 — Pondering / infinite search (measured 2026-08-22)
+
+TWO SEPARATE MECHANISMS. Establish which one you are looking at before
+concluding anything:
+  * `TITANIUM_PONDERING` env auto-ponder -- what the match harness drives
+    (`engine_session.py` sets it), read with `.unwrap_or(true)` so it is ON by
+    default in every session. THIS is the path the gated ponder Elo gain used.
+    VERIFIED WORKING: ponderNodes > 0 between moves.
+  * `go infinite` / `stop` / `ponderhit` / `movemiss` -- a v15 session extension.
+    The module docstring still claims these are "disabled -- not routed in
+    main.rs", which is now half wrong.
+
+- **8.1 `ponderhit` and `movemiss` emit no `bestmove`.** Measured with an
+  interactive driver and a 6s wait: `go infinite e4` then `ponderhit 800`
+  produces info json but never a bestmove line; same for `movemiss e6 800`.
+  `stop` works and returns one. Any external GUI driving the standard protocol
+  would hang. The harness never used these, so no gated result is affected.
+- **8.2 (COSTS REAL STRENGTH) Pondering does not use Lazy SMP.** Same binary,
+  `--threads 4`:
+      go 1.0        -> helperNodes = [594371, 561093, 553494]   3 helpers live
+      go infinite   -> helperNodes = []                          single-threaded
+  Pondering happens on the OPPONENT's clock, so those threads are free compute
+  being discarded -- ~75% of ponder capacity on a 4-thread box. Fixing this is
+  pure upside with no clock risk: nothing is being spent that the engine would
+  otherwise use.
+- **8.3** The session docstring is stale and should say what is actually true,
+  since it is the first thing anyone reads about the protocol.
+
 ### Phase 7 — Time management (2026-08-22)
 
 - **7.1 + 7.2 DONE (unmerged, `perf/tm-increment` b52e6bc), NOT GATED** — `time_alloc.rs` had no
@@ -254,6 +282,128 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
     `1 - P(decided | ply)` instead of P(move changed | ply).
   THIS IS THE "EFFICIENCY NOT ELO" METRIC ASKED FOR: it scores an allocation by
   whether the decisions it buys can still change the RESULT, and needs no gate.
+  **FIRST MEASUREMENT TAKEN 2026-08-22** (`/tmp/decided2.py`, 1,200 games,
+  `titanium_champion_search` labels joined to game_moves by ply):
+      ply     mean |eval|   frac |eval|>0.99
+      0-5        0.594          50.9%
+      12-17      0.825          55.5%
+      24-29      0.964          74.1%
+      36-41      0.935          86.2%
+      42-47      0.974          91.3%
+      60-65      0.982          94.9%
+  Broadly supports the ply-30 model: ~3/4 of positions are already at |eval|
+  >0.99 by ply 24-29, >90% past ply 42. think_value meanwhile pays 0.70 of peak
+  at ply 30-40 and 0.40 at 40-50 -- deep search bought for positions that are
+  86-91% settled.
+  CAVEAT, do not skip it: these are the ENGINE'S OWN evaluations. An
+  overconfident evaluator produces this curve whether or not the games are
+  really decided, and this corpus has a documented extreme-target problem. So
+  this justifies refitting the tail as a HYPOTHESIS TO TEST, not as fact.
+  A FIRST ATTEMPT WAS CONFOUNDED and is recorded so it is not repeated: using
+  sign(value_stm) as a winner prediction measured LABEL BIAS, because value_stm
+  has mean 0.71 -- the sign nearly always says "side to move is winning", which
+  alternates with ply parity and produced a meaningless 87%/50%/87% U-shape.
+  BETTER NEXT VERSION: among positions the engine calls UNDECIDED (|eval|<0.9)
+  at ply P, how often does the eventual outcome match the eval sign? That tests
+  calibration rather than confidence, and is immune to the bias above.
+- **7.5 (THE ALLOCATION IDEA, 2026-08-22) — the increment is a FLOOR, so the
+  main clock should only be divided over the moves that still decide anything.**
+  With 2s/move guaranteed forever, the conversion phase is already funded. The
+  module's own comment agrees: "plies 46+ cost 0-1ms per move however much they
+  are offered" -- which is why TAIL_MS_PER_MOVE is a token 100ms. So 2s/move is
+  an order of magnitude MORE than those moves can use.
+  Today `expected_own_moves` counts every remaining move as needing main-clock
+  money, so it reserves for a tail the increment already pays for. Dividing the
+  main clock over the ~12-15 own moves in plies 6-30 instead is close to 2x the
+  budget in the deciding phase, taken from a phase that provably cannot spend it.
+  THE RIGHT DIVISOR is not "moves left" but "moves left that can still change
+  the RESULT", i.e. weight each future move by `1 - P(decided | ply)`. That is
+  exactly the curve measured in 7.3, so 7.5 and 7.3 are the same refit seen from
+  two directions -- the user's intuition and the corpus agree.
+      ply 0-5 49% still open | 12-17 45% | 24-29 26% | 36-41 14% | 42-47 9%
+  BUILD IN THE TAIL RISK: ~26% of positions at ply 24-29 and 9-14% at ply 36-47
+  are STILL OPEN. Front-loading without a reserve means landing on 2s/move in a
+  genuinely undecided position. The reserve should be sized to that minority,
+  not to every late move -- which is the distinction the current TAIL_MOVES
+  constant already gropes at.
+  **BLOCKED 2026-08-22 -- the premise did not survive its own safety check.**
+  `tools/decided_calibration.py`, 1,200 games, 22,096 positions where the engine
+  claims |eval| > 0.99 (parity convention VERIFIED by scoring both: 67.3% vs
+  32.7%):
+      ply 0-5   46.8% correct   <- BELOW CHANCE
+      ply 12-17 68.6%
+      ply 24-29 68.8%
+      ply 36-41 61.9%
+      ply 42-47 61.1%
+  A claim of >0.99 certainty is right ~65% of the time. So the earlier "74%
+  decided by ply 24-29" measured how often the engine ASSERTS certainty, not how
+  often games are decided -- very different numbers. Front-loading the main
+  clock on this would walk into genuinely open endgames with nothing left.
+  The below-chance opening figure names the likely cause: every position of a won
+  game is labelled a certain win (see the extreme-target finding), so
+  `titanium_champion_search` values are partly OUTCOME-PROPAGATED rather than
+  search opinions -- which is exactly how you get confident-and-wrong in the
+  opening.
+  TO UNBLOCK, a trustworthy decidedness signal is needed. The label DB cannot
+  provide it. Run the ENGINE at high budget over sampled corpus positions and
+  compare its verdict to the actual outcome; that costs CPU, so it waits for a
+  free box. Until then 7.5 stays unimplemented -- the idea is sound, the
+  evidence for its threshold is not.
+  **REFRAMED 2026-08-22 (user), and the objection narrows a lot.** The strategy
+  is: spend the MAIN clock where it decides the game, run it to zero by ~ply 40,
+  then live on the 2s increment. THE KEY PROPERTY I UNDER-WEIGHTED: with an
+  increment you CANNOT FLAG. Running the main clock to zero is not a time-loss
+  risk, it is a transition to a 2s/move regime. So the objection is not "you
+  might lose on time", it is only "how much worse is the engine at 2s than at
+  13s in that phase" -- a quantitative question, not a safety one.
+  Measured already: 2s buys DEPTH 12 in a wall-heavy position (13s buys 17). So
+  the cost is 5 plies of search in the tail, against roughly doubling the budget
+  in plies 6-30. That trade is very plausibly positive.
+  A FLAG MARGIN IS STILL NEEDED: spending exactly `inc` keeps the clock flat only
+  if nothing else costs time; GUI/transport overhead drains it. Spending slightly
+  under is required. INC_TRUST = 0.85 (chosen in 7.1 for an unrelated reason --
+  unearned increment) gives 1.7s against a 2s increment, which is exactly that
+  margin. The two requirements agree.
+  MEASUREMENT THAT DECIDES IT (`tools/late_game_budget_cost.py`, written): real
+  corpus positions at ply 40-60, best move at 2s vs 13s, with a 45s reference
+  arbitrating. `agreement(2s, deep)` vs `agreement(13s, deep)` is the cost of the
+  regime in decisions -- the "efficiency not Elo" metric, and it uses NO labels,
+  so the calibration problem above cannot contaminate it.
+  **FIRST RESULT 2026-08-22, ply 40-60, n=8: ZERO COST.** 8/8 identical best
+  moves at 2s, 13s and 45s. The reported depths (d99, d128, d24, d22) are PROOF
+  scores, not search depths -- the race certificates resolve those positions
+  outright, so extra time buys literally nothing there. In that band the
+  increment regime is not merely safe, it is free.
+  n=8 and the band was already settled, so this does not yet give the CUTOFF.
+  The number that decides 7.5 is where 2s STARTS to disagree; sweeping earlier
+  bands (ply 22-34 running).
+  NOTE THE SHAPE THIS IMPLIES: if the tail is resolved by certificates rather
+  than by search, then time spent there is wasted regardless of the clock model,
+  and think_value's 0.40-at-ply-40-50 term is paying for proofs that are instant.
+  That is a stronger version of the same conclusion 7.3 reached from the other
+  side, and it does NOT depend on the label calibration that blocked 7.5.
+  **CUTOFF SWEEP DONE 2026-08-22** (engine vs itself, 45s deep arbiter, no
+  labels -- so the calibration problem that blocked this cannot contaminate it):
+      ply 40-60, n=8 :  2s / 13s / 45s agree 8/8.  ZERO cost.
+      ply 22-34, n=12:  2s agrees with deep 66.7%, 13s agrees 75.0%.  -8.3 pts.
+  The regime is FREE after ~ply 40 and costs real decisions before ~ply 34, so
+  the front-loading cutoff sits nearer 35-40 than 30. SMALL SAMPLES -- 8.3 points
+  on n=12 is one position. Directional, not precise; widen before writing a
+  constant into the allocator.
+  WHY the tail is free: the depths at ply 40-60 are PROOF scores (d99, d128),
+  not search depths. The race certificates resolve those positions outright, so
+  extra clock buys nothing there whatever the time model. That is the same
+  conclusion 7.3 reached from the label side, reached here WITHOUT labels.
+- **7.6 DONE (`perf/tm-increment` eb5717d)** — transport margin. The driver
+  relaying a move is Python/JS, where a round trip is tens of ms, so spending
+  exactly `inc` drains invisibly. INC_TRANSPORT_MARGIN_MS = 250 comes off every
+  increment BEFORE INC_TRUST, so a sub-margin increment contributes nothing.
+  Below LOW_CLOCK_MS = 10s the spend is additionally capped at `inc - margin` so
+  every move nets the clock UPWARD -- caught by a test after the plain margin
+  still left only 212ms of growth at rem=3s. Above 10s no cap: drawing the main
+  clock down is the intended behaviour.
+  ORDER: widen the cutoff sample -> 7.5 refit -> 7.4.
+
 - **7.4 — a learned time-management function** (asked for: "some AI to train for
   time management ... so we don't have to find values ourselves"). Only worth
   doing AFTER 7.3: a net fitted to the same wrong target learns the same wrong
