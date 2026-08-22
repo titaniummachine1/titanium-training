@@ -1379,6 +1379,15 @@ def main() -> int:
         record_cycle(rec)
         log(f"  cycle done in {rec['elapsed_sec']/60:.1f} min")
 
+        # gate_elo has always been recorded; nothing ever read it as a SERIES.
+        # Four cycles ran at -16.7, -17.4, -36.3, -64.7 before a human noticed.
+        from decline_guard import DecliningCandidates, check_not_declining
+        try:
+            check_not_declining(METRICS_DB)
+        except DecliningCandidates as exc:
+            log(str(exc))
+            return 1
+
     log(f"finished {cycle_limit} cycles, {promotions} promotions")
     return 0
 

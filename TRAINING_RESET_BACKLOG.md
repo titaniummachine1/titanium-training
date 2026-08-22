@@ -130,6 +130,64 @@ Phases are ordered by dependency, not preference.
 - **4.3** NPS gap (~850k vs 1,200k) and `eval-packed-batch` building a full
   search object per position (~6 ms) — independent wins.
 
+### Phase 5b — Why the gate keeps disagreeing with the loss (2026-08-22)
+
+Fresh evidence, cycle completed 04:17: candidate hit a **new best val_loss
+0.40818** and lost the champion match by **-64.7 Elo** (1000 games @ 10k nodes),
+then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
+
+- **5b.0 (HIGHEST — found 2026-08-22, likely THE explanation) — the label
+  source filter is a DENYLIST and it leaks ~42% model opinion.**
+  `build_cache_from_labels_db.py --exclude-sources` documents its own intent as
+  "excludes every source that is NOT a game outcome", citing the 2026-08-16
+  measurement that 54.4% of labels were model opinion, "which is
+  self-distillation -- the net is taught to reproduce the evaluator it already
+  is". The loop passes no override, so the default applies. It lists every
+  `*_engine` source it knew about, the AZ value heads and the oracle family --
+  and MISSES:
+      titanium_champion_search              SEARCH OPINION (987,136 imported 08-21)
+      overnight_selfplay_search             SEARCH OPINION
+      overnight_selfplay_discounted_search  SEARCH OPINION
+      overnight_selfplay_discounted_engine  ENGINE EVAL (the list has
+                                            overnight_selfplay_engine but not
+                                            the later _discounted_ variant)
+  ESTIMATE from a 400k-row sample (per-label, first rows in pos_key order, so
+  indicative not exact): of labels surviving the filter, **103,063 / 246,180 =
+  ~42% are model opinion**.
+  WHY THIS EXPLAINS THE GATE: the candidate is trained substantially on the
+  reigning CHAMPION's own search output. Fitting that converges the student
+  toward the champion and never past it, so a candidate-vs-champion gate can at
+  best tie. Observed: new best val_loss (fitting the champion's opinions better)
+  with -64.7 Elo and "beat nobody" twice running.
+  FIX (design, not a patch): a denylist that must be hand-edited whenever a
+  source is added is the failure. Invert it to an ALLOWLIST matching the stated
+  intent -- accept `*_outcome` only -- which is self-maintaining and fails
+  CLOSED when a new source appears. Then re-measure the opinion fraction and
+  assert it is zero.
+  CAUTION: this changes what the net trains on, so it is a real experiment, not
+  a cleanup. Existing cached rows keep the targets they already have
+  (`--incremental` never revisits them), so a clean test needs either a fresh
+  cache or `--force --rebuild-features`, which is the ~25 min full re-read.
+  NEEDS A HUMAN DECISION before running.
+- **5b.1 (HIGH, cheap) — compute val_loss PER SOURCE, not pooled.**
+  The validation split is drawn from the same mixed corpus as training, and that
+  corpus blends teachers hundreds of Elo apart plus the engine's own opinions
+  plus ~20% of repeated positions that contradict each other. A held-out slice
+  of a contradictory mixture is still a contradictory mixture, so pooled
+  val_loss measures "how well does the net fit the blend" -- whose optimum is
+  the blend's weighted MEAN, not the strongest player. On that reading the gate
+  is not disagreeing with the loss; the loss is answering a different question
+  and answering it correctly.
+  PREDICTION IF TRUE: loss falls on the weak/plentiful sources and is flat or
+  rising on the strongest (`friend_selfplay` = quoridor-zero.ink, ~300 Elo above
+  us). If instead every per-source curve falls together, this is WRONG and the
+  problem is elsewhere -- which is what makes it worth running.
+  CHECK FIRST: `zeroink_nn` is excluded by default per the true-target-
+  distribution finding, so the strongest teacher may not even be in the average.
+- **5b.2** If 5b.1 confirms, the training signal should be per-source weighted
+  (or single-teacher), not a pooled mean. That is the concrete form of "provenance
+  must be first class".
+
 ### Phase 6 — Engine hot path (added 2026-08-21, from the search review)
 
 Review of `src/titanium/search` at v19.8.3, NOW PROFILED (2026-08-21,
@@ -186,6 +244,27 @@ DONE (merged to main):
   five minutes because training was saturating the CPU. Run it before EVERY
   merge; two merges went out today on targeted subsets, which is how three
   failures survived.
+
+DONE (branch `perf/qsearch-no-reflood`, awaiting a gate — all three are
+BEHAVIOUR-PRESERVING and were verified by fixed-depth node parity, which is
+load-independent so it was valid while training ran. Node counts identical on
+three wall-heavy lines: 2984 / 15815 / 2361, same moves, same scores. Gate the
+three together for the combined speed number; they cannot change decisions, so
+one gate suffices and a loss can be bisected):
+- **6.7** qsearch no longer unmakes/refloods/remakes/refloods for one bool. The
+  parent's distance layers already hold the pre-wall field (descendants only
+  write slots at their own ply or deeper), so `ab` records (nd0, nd1) for its
+  children once per node and qsearch reads it directly. Was 1,671,715 calls to
+  EACH of two refresh sites per profile run, ~3.4%. `0e801f9`
+  The cheap `wall_incr_refresh_flags` edge test is deliberately NOT used: it is
+  only sound on the PRE-wall field, and the live field there is post-wall. That
+  was the faster-looking wrong fix.
+- **6.2** pre_d0/pre_d1 hoisted out of the move loop -- loop-invariant, and each
+  read scans up to 81 u128 layers, so 2n scans per node became 2. `1b54ba7`
+- **6.3 (half)** the parallel `cat_heats` array is gone -- 640 B zeroed plus an
+  n-element copy per node for values already in heat_by_id. `01175cc`
+  The other half (heat_by_id's own 1 KB, dead at depth 1) needs a restructure,
+  not a deletion, because it is read from inside the move loop.
 
 DONE (branch, gating now):
 - **6.10 / 6.11** on `feat/wall-ignore-default`: the certificate's per-call
@@ -262,12 +341,26 @@ Correctness / soundness:
   because it resolves through `race_tbl`'s retrograde solve rather than a
   topology rule — UNVERIFIED. Failure mode is label poisoning. Settle by
   enumeration, the way 6.0 was settled.
-- **6.9** `search_impl.rs:4316` — the after-CAT branch skips the refresh on
-  `cached_stamp` alone while the ordinary branch also requires
-  `dist_indices_valid_for_current_topology()`, and `pending_cat_child_ply`
-  goes stale when the CAT child returns early from `ab_node_guard`. Either
-  the check is needed (fast path unsound) or it is not (every other node pays
-  for nothing). Both cannot be right.
+- **6.9 RESOLVED — NOT A BUG (measured 2026-08-22).** The two paths really do
+  disagree, and often: instrumented on `diag/after-cat-refresh`, the after-CAT
+  fast path skips while `dist_indices_valid_for_current_topology()` is FALSE on
+  **801,243 of 2,464,444 skips (32.5%)** in one position and **393,948 of
+  1,099,357 (35.8%)** in another. So the question was real. The answer is that
+  the STRICT CHECK IS OVER-STRICT, not that the fast path is unsound.
+  MECHANISM, confirmed in `refresh_dist_inner`: `dist0_idx` is redirected to the
+  current ply ONLY when `refresh0` is true, i.e. only when the wall actually cut
+  a shortest-path edge. When it cuts nothing, the incremental path deliberately
+  keeps the PARENT's field -- correct, the distances did not change -- and never
+  writes a key for it. The field is therefore valid as DATA while its key names
+  an older topology, which is exactly what the key check reports as invalid.
+  So the stale `pending_cat_child_ply` flag is harmless too: the worst it does
+  is take a skip that is sound anyway.
+  LEFTOVER (micro): the ordinary branch's extra check costs a
+  `wall_topology_key()` Zobrist XOR plus two array compares per node, and when
+  it fails it calls `refresh_dist_site`, which early-returns on the stamp check
+  immediately. Skipping on the stamp alone there would be semantically
+  identical. Small, and it is a search-behaviour-neutral change, so it belongs
+  with the 6.2/6.3/6.7 batch if anyone wants it.
 
 Reverse futility (RFP), measured 2026-08-21:
 - **RFP is one of the most active things in the search.** Feature-gated counters
@@ -326,6 +419,31 @@ Extension heads + calibrated bounds (design, 2026-08-21):
   BONUS: that eval is denominated in plies with no sigmoid and no cp scale, so
   adopting it resolves 6.16 as a side effect and makes every margin (RFP
   included) stable across net swaps.
+- **6.23 — WHERE to call the extension head: once per depth at the PV LEAF.**
+  This is the design decision that makes the whole idea affordable. The
+  wall-ignorance certificate died at 1,059,979 calls per search to buy 4 cuts.
+  One call per iterative-deepening iteration at the PV head is ~15-30 calls per
+  MOVE -- three to four orders of magnitude cheaper, so it only has to be
+  occasionally right to pay for itself. Cost stops being the constraint the
+  moment it leaves the per-node path.
+  LEAF-ONLY BEATS PATH-ACCUMULATED, and not merely because it is easier to
+  train: the extension still available from a position is a function OF THAT
+  POSITION -- wall layout, both hands, both pawns, side to move. How the search
+  arrived does not change what can still be done to the runner. Accumulating
+  per-ply extensions along the PV would re-derive information the leaf already
+  encodes: more parameters, harder targets, no extra signal.
+  CONSTRAINT THAT FALLS OUT OF IT: a value computed only at the PV leaf CANNOT
+  serve as an alpha-beta pruning bound at arbitrary nodes -- a bound may only
+  cut where it has been evaluated. So it does not tighten alpha/beta the way
+  `one_wall_race_bound` and friends do. What it CAN do:
+      * root move selection / tiebreak -- "this line is unstoppable" overriding
+        a mediocre eval, which is the endgame-with-walls case this is for
+      * search EXTENSION trigger -- spend depth verifying a line it flags
+      * aspiration window shaping -- confident bound narrows, uncertain widens
+      * a score in the UNPROVEN band (6.15), never wearing a proof's score
+  Combine with 6.22's clamp, `ext_bound = min(provable_ceiling(walls),
+  learned_quantile(tau))`, and the learned part can only tighten inside a proof.
+
 - **6.21 — the extension head was the right answer to the WRONG question.**
   It was pointed at EVAL (`eval = (d_opp+ext_opp) - (d_me+ext_me)`), where it
   competes with the NNUE at the NNUE's own job. The certificate is what needs
