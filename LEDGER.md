@@ -112,3 +112,45 @@ they previously did not.
 Guardrail: restoring the old 3000 base is now a BUILD ERROR
 (`error[E0080]: a guessed race score must never reach a proven one`), verified
 by doing it.
+
+## T-003 (2026-08-21) — wall-ignorance certificate ON by default — REJECTED at -118 Elo
+
+Change: the wall-ignorance loss certificate is the only certificate that can
+fire while walls are still IN HAND. It compares the winner's ceiling (a
+zero-delay corridor: a shortest path where every edge is irreplaceable, so no
+wall can lengthen it) against the loser's floor (their BFS distance). Ceiling
+beats floor => the opponent's walls are irrelevant => proven win.
+
+It had never run in a single recorded gate, being behind
+`TITANIUM_WALL_IGNORE_LOSS_CERT`. Turned on (hard rule 2: no opt-in strength
+switches), with its per-call `Instant::now()` and five shared AtomicU64s first
+compiled out of release so the gate would measure the certificate rather than
+its own instrumentation.
+
+FIRE RATE, measured BEFORE gating: `wall_ignore_calls` 1,059,979 against
+`wall_ignore_decisive` **4**. It ran on ~44% of nodes -- each call a BFS path
+reconstruction plus a Vec allocation per side, then a flood per path edge -- to
+buy four cuts per million.
+
+  gate 1  1000 games, fixed 3000 nodes: 492-508-0, 0.4920, lb95 0.4611
+          A/B engine_ms 1.2256 -> 22.6% SLOWER at equal nodes
+  gate 2  1000 games, fixed 10 ms:      382-618-0, 0.3820, lb95 0.3524
+          A/B nodes 0.4254, depth 6.08 vs 7.31 -> 58% of the baseline's nodes
+
+**-118 Elo.** Cleanest demonstration yet of why both budgets are run: at equal
+nodes the certificate looks nearly harmless, because it almost never fires;
+only the clock reveals it is burning a fifth of the search. Either gate alone
+would have misled.
+
+The IDEA is sound and unique. The TRIGGER is what fails -- requiring EVERY edge
+of the shortest path to be irreplaceable essentially never holds on an open
+9x9. Backlog 6.19-6.22 is the loosened form: bound the extension rather than
+prove it zero, clamped per walls-in-hand bucket by
+`ext_bound = min(provable_ceiling(walls), learned_quantile(tau))` so a learned
+head can only tighten inside a proof.
+
+Removal merged at 51a93d9 and separately gated NEUTRAL (3000 nodes 0.5140,
+10 ms 0.4775, pooled 0.4958 over 2000 games, equal nodes and equal speed --
+what removing never-executed code looks like). `research::wall_ignore_*` keeps
+the module and every test; the hygiene guard now covers it alongside the
+tablebase.

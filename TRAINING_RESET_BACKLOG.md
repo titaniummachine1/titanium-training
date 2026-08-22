@@ -212,6 +212,58 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   (or single-teacher), not a pooled mean. That is the concrete form of "provenance
   must be first class".
 
+### Phase 7 — Time management (2026-08-22)
+
+- **7.1 + 7.2 DONE (unmerged, `perf/tm-increment` b52e6bc), NOT GATED** — `time_alloc.rs` had no
+  increment at all; its own docstring said "Sudden-death move budget". At
+  3min+2s that is ~60s of a ~240s budget the planner did not know it had. The
+  pool is now `remaining + moves_left*inc`, split by the same think_value share.
+  FINAL MODEL: `share + inc*INC_TRUST`, clamped to the clock in hand. The share
+  is what think_value already judged affordable; the increment comes straight
+  back after the move, so the sum is sustainable by construction.
+  `go rem 180 inc 2` parses; a bad `inc` is a loud error. 18 tests.
+  TWO WRONG MODELS TRIED FIRST, kept in the comments so nobody retries them:
+    * POOLED (remaining + moves_left*inc, split by think_value): 2.2x
+      sudden-death on a healthy clock, and at rem=3s inc=2s it planned 2,228ms
+      against a 2,000ms increment -- bleeding ~200ms a move until it flags.
+    * POOLED + a uniform `inc + clock/moves_left` cap: the uniform cap fights
+      think_value's non-uniform split and made the incremental build spend LESS
+      than sudden-death (5,264 vs 14,781ms at 3min). Scoping it by
+      `remaining < K*inc` then broke for large increments (inc=10s gave
+      22,676ms against inc=5s's 60,304ms).
+  Live engine, ply 12: rem 3 inc 2 -> 1,000ms; rem 180 inc 2 -> 13,540ms vs
+  13,176ms sudden; rem 180 inc 10 -> 21,938ms (+8,762 ~= 10s*0.85).
+  OWES A GATE -- it changes real search budgets.
+- **7.3 (THE IMPORTANT ONE) — think_value is calibrated on the WRONG quantity.**
+  Its doc comment is explicit: "Measured P(the search CHANGED ITS BEST MOVE) ...
+  by ply: 1.00 at 6-12, 0.75 by 18, 0.55 by 42, 0.12 by 60".
+  P(move changes) is not P(RESULT changes). They agree early and diverge exactly
+  where the game gets decided: in a settled position the search keeps switching
+  between several winning moves, or several losing ones, so the change rate
+  stays at 0.55 by ply 42 while the outcome has been fixed for a dozen plies.
+  The allocator therefore pays middlegame prices for conversion work.
+  USER'S MODEL (2026-08-22): "the first 30 plies decide who wins, then you
+  convert the win or desperately delay the inevitable". If that holds, the ply
+  term should fall off a cliff after ~30 rather than easing 0.90 -> 0.70 -> 0.40.
+  MEASUREMENT, from the corpus, no games played:
+    for each ply P, over completed games, compute
+       P(the eventual winner is already identifiable at ply P)
+    e.g. does the side ahead on the engine's eval / distance at ply P go on to
+    win? Plot that against P. If it saturates near 1.0 around ply 30, the user's
+    model holds and think_value's tail is miscalibrated; refit the ply term to
+    `1 - P(decided | ply)` instead of P(move changed | ply).
+  THIS IS THE "EFFICIENCY NOT ELO" METRIC ASKED FOR: it scores an allocation by
+  whether the decisions it buys can still change the RESULT, and needs no gate.
+- **7.4 — a learned time-management function** (asked for: "some AI to train for
+  time management ... so we don't have to find values ourselves"). Only worth
+  doing AFTER 7.3: a net fitted to the same wrong target learns the same wrong
+  curve faster. Once the target is P(result changes | position), the natural
+  form is a small head over features the engine already computes (ply, walls in
+  hand, both distances, eval margin, best-move stability) predicting that
+  probability directly, with the schedule spending proportional to it. That
+  replaces the hand-fitted ply/wall/lead terms with one fitted function, and it
+  is trainable from corpus outcomes with no self-play.
+
 ### Phase 6 — Engine hot path (added 2026-08-21, from the search review)
 
 Review of `src/titanium/search` at v19.8.3, NOW PROFILED (2026-08-21,
