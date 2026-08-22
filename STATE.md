@@ -19,13 +19,57 @@ cache builder's INNER JOIN drops them silently. 1,746,891 keys sit in
 This is the most plausible cause of the training decline still standing, and it
 explains why value-discount looked like a dead end before.
 
-    NEXT ACTION: finish training/materialize_pending_positions.py and run it.
+    NEXT ACTION: it is running. When it finishes, rebuild the cache
+    incrementally and read the 12.4 drop breakdown it now prints.
 
-**`training/materialize_pending_positions.py` is WRITTEN, UNCOMMITTED, and HAS
-NEVER COMPLETED A RUN. Do not trust it or launch it as-is.** Known defect: the
-resume scan (`SELECT pos_key FROM positions WHERE position_data IS NOT NULL`
-over a 20 GB DB) is too slow — index it or stream it. Design is sound and the
-reasoning behind each choice is in its docstring.
+**UPDATE 2026-08-23 01:40 — rewritten, proven, and RUNNING.** Commit
+`00ee098a` on `pipeline/trustworthy-generation`. Log:
+`training/runs/materialize_20260823.log`, ~90 min, 10 workers, 1,746,891 rows.
+
+The resume-scan defect is fixed: an indexed `LEFT JOIN` driven by the 1.7M
+pending keys returns in **16.5 s**, against a full scan of the 22 GB table that
+did not finish in 12 minutes. Dry run over 20,000 keys: **0 missing records,
+0 unusable, 333 rows/s.**
+
+The draft's DESIGN, however, was not sound, and the reason is worth keeping:
+
+### The blob was hiding two invisible bugs — state is in COLUMNS now
+
+`position_data` as an unlabelled blob forced every reader to guess a
+convention, and this repo has two that disagree. Measured across all 17 sources:
+
+    QuoridorBoard.pack_state()   engine space, absolute
+    pack_record()                record space, vertically MIRRORED
+
+They agree on **0% of odd plies**, and on even plies only until the first
+asymmetric wall. `verify_record_packing.py` FAILS at its own default
+`--games 25` (`selfplay_train_000053`, ply 1) — the "prove the packing" claim
+in `8554da27` never held.
+
+What that would have cost, both invisible after the fact:
+
+  * **`side_to_move` inverted on all 1.74M new rows.** The corpus stores
+    `side_to_move == rec['turn']` in **100%** of 4,000 sampled rows; both
+    packing paths emit `1 - turn`.
+  * packed bytes contradicting the `feature_vec` on their own row, since
+    `record_to_fv` consumes record space.
+
+The stored record is the engine board flipped **vertically** — cell
+`row -> 8-row`, wall slot `row -> 7-row`, players NOT swapped, so `turn` is the
+engine turn either way.
+
+Fix: typed columns on the position row. A column has no convention to guess.
+`training/position_state_columns.py` states it once;
+`training/verify_state_columns.py` PROVES it by transcribing the same positions
+along two independent paths — stored record vs replayed `game_moves` — and
+asserting equality. **7,118 positions, 17 sources, 100% agreement.** The
+materializer runs that proof as a PRECONDITION on every run and refuses on
+mismatch. No JSON is written; `position_data` stays NULL for new rows.
+
+**12.4 is instrumented too.** Every silent exit in
+`build_cache_from_labels_db.flush_position` now has a counter and the totals
+must close or it raises. That is the uncounted 935,792 — it will name itself on
+the next cache build rather than being guessed at.
 
 ### Do NOT train on `training/runs/flywheel/cache_outcome_only`
 
