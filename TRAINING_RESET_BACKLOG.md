@@ -258,6 +258,28 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   the strength auditor: report RESOLVED values, not observed ones. A line
   reading `rem=180 inc=0 (IGNORED trailing "2" -- did you mean "inc 2"?)` would
   have caught this on its first run.
+- **11.5 DONE — `tools/binary_match/gate_clock.py`**, the clock harness the
+  time-management work needs. Two args, no flags, 3min+2s, and it FORCES the
+  three things that must hold or the run measures something else:
+    1. `--tm-sched-a` AND `--tm-sched-b`. Without them the harness computes
+       `move_sec = remaining / 20` IN PYTHON and sends `go <sec>` -- the
+       engine's allocator is never consulted and `time_alloc.rs` is bypassed
+       entirely. THIS IS A THIRD LAYER OF THE SAME TRAP and it is not optional.
+    2. neither fixed budget set (either short-circuits the clock path).
+    3. the `inc` keyword fix from 11.1.
+  It refuses to report unless status.json proves all of it, and prints its own
+  noise floor plus the per-ply budget SPREAD, because a flat stdev on both sides
+  is what a bypassed allocator looks like.
+  END-TO-END PROOF TAKEN 2026-08-22, 2 games at 8s+0.3s:
+      increment_sec 0.3, fixed_nodes None, fixed_movetime None
+      102 plies, budget mean 204.9ms, stdev 377.0, range 0-1247
+      spread/mean 1.84 -- a Python remaining/20 split would be smooth and start
+      near 400ms; this is think_value weighting, i.e. the ENGINE choosing.
+  So the whole chain works for the first time: Python sends the keyword, the
+  parser reads it, time_alloc spends it.
+  COST NOTE: a 3min+2s game is minutes of wall clock, so a real clock gate is
+  HOURS, not gate.py's ~13 minutes. Default 300 games; the noise floor is
+  printed so a small delta is not over-read.
 - **11.4 CONSEQUENCE FOR GATING `perf/tm-increment`.** `gate.py` hardcodes
   `--fixed-nodes 3000` and `--fixed-movetime-sec 0.01`; the harness only calls
   `go_remaining_detailed` when BOTH are None. So neither standard gate hands the
