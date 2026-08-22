@@ -23,7 +23,8 @@ if str(_TRAINING) not in sys.path:
 
 from build_feature_cache import FV_LEN, FEATURE_SCHEMA, make_fingerprint, record_to_fv
 from label_resolution import resolve_position_label_bundle
-from label_weights import game_phase_from_packed, game_phase_from_record
+from label_weights import (game_phase_from_packed, game_phase_from_record,
+                           game_phase_from_walls)
 from safe_db_ops import assert_not_wal_or_journal, assert_wal_not_bloated
 from titanium_training.validation.engine_identity import load_expected_stamp
 
@@ -323,7 +324,8 @@ def main() -> int:
     if pending_only:
         query = f"""
             SELECT l.pos_key, l.source, l.value_stm, l.n_samples,
-                   p.position_data, p.feature_vec
+                   p.position_data, p.feature_vec,
+                   p.p0_walls, p.p1_walls
             FROM cache_pending_positions q
             JOIN labels l ON l.pos_key = q.pos_key
             JOIN positions p ON p.pos_key = l.pos_key
@@ -333,7 +335,8 @@ def main() -> int:
     else:
         query = f"""
             SELECT l.pos_key, l.source, l.value_stm, l.n_samples,
-                   p.position_data, p.feature_vec
+                   p.position_data, p.feature_vec,
+                   p.p0_walls, p.p1_walls
             FROM labels l
             JOIN positions p ON p.pos_key = l.pos_key
             {where}
@@ -366,6 +369,7 @@ def main() -> int:
     cur_key = None
     cur_data = None
     cur_feat = None
+    cur_walls = None
     reused = [0]
     computed = [0]
     # A stored vector whose length is not FV_LEN falls through to a recompute.
@@ -373,6 +377,13 @@ def main() -> int:
     # corpus with nothing in the log saying so, so it is counted and it fails
     # the build unless --rebuild-features says the recompute was the intent.
     stale_fv = [0]
+    # 12.4: every exit from flush_position that is not a written row. The build
+    # used to report "0 failed" while 935,792 joinable positions vanished,
+    # because `failed` was incremented on the featurization path ONLY and the
+    # other three exits were bare `return`s. Nothing is allowed to leave this
+    # function uncounted now, and the totals are asserted to close below.
+    drops = {"undecodable_record": 0, "no_label_bundle": 0,
+             "already_cached": 0, "no_state_at_all": 0}
     backfill: list[tuple] = []
     cur_labels: list[tuple[str, float, int]] = []
     cur_n = 0
@@ -435,20 +446,32 @@ def main() -> int:
             else None
         )
         rec = None
-        if packed is not None:
+        if cur_walls is not None:
+            # Typed state columns. A column has no convention to guess, which is
+            # the whole reason they exist -- see position_state_columns.py.
+            phase = game_phase_from_walls(*cur_walls)
+        elif packed is not None:
             phase = game_phase_from_packed(packed)
+        elif raw is None:
+            # No state at all: neither columns nor a blob. Nothing can be done
+            # with this row, and it must be COUNTED rather than vanish.
+            drops["no_state_at_all"] += 1
+            return
         else:
             try:
                 rec = json.loads(bytes(raw).decode("utf-8") if isinstance(raw, bytes) else raw)
                 phase = game_phase_from_record(rec)
             except (json.JSONDecodeError, UnicodeDecodeError):
+                drops["undecodable_record"] += 1
                 return
         bundle = resolve_position_label_bundle(cur_labels, game_phase=phase)
         if bundle is None:
+            drops["no_label_bundle"] += 1
             return
         target = (float(bundle.target) + 1.0) / 2.0
         if existing_row is not None:
             if not pending_only or target_mmap is None:
+                drops["already_cached"] += 1
                 return
             target_mmap[existing_row, 0] = target
             obs[existing_row] = int(bundle.position_occurrence_count or 1)
@@ -468,7 +491,7 @@ def main() -> int:
                 reused[0] += 1
             else:
                 stale_fv[0] += 1
-        if fv is None and packed is None:
+        if fv is None and packed is None and rec is not None:
             fv = record_to_fv(rec, target)
             if fv is not None:
                 computed[0] += 1
@@ -497,13 +520,14 @@ def main() -> int:
             print(f"    featurized {n_total:,} positions "
                   f"({seen_positions:,} seen, {failed:,} failed)", flush=True)
 
-    for pos_key, source, value_stm, n_samples, data, feat in cur:
+    for pos_key, source, value_stm, n_samples, data, feat, w0, w1 in cur:
         k = str(pos_key)
         if k != cur_key:
             flush_position()
             cur_key = k
             cur_data = data
             cur_feat = feat
+            cur_walls = None if (w0 is None or w1 is None) else (float(w0), float(w1))
             cur_labels = []
             cur_n = 0
         cur_labels.append((str(source), float(value_stm), int(n_samples or 1)))
@@ -530,6 +554,28 @@ def main() -> int:
     con.close()
     if updated_existing[0]:
         np.save(cache_dir / "observation_counts.npy", np.array(obs, dtype=np.int32))
+
+    # ---- 12.4: the accounting must close, and it must be visible ----
+    # A stage that reports "0 failed" while three quarters of its input
+    # disappears is worse than one that crashes. Every position the query
+    # returned lands in exactly one bucket below, and the sum is checked.
+    accounted = (n_total + failed + updated_existing[0]
+                 + sum(drops.values()))
+    print(f"  rows seen {seen_positions:,} -> written {n_total:,}", flush=True)
+    for reason, n in sorted(drops.items(), key=lambda kv: -kv[1]):
+        if n:
+            print(f"    dropped {n:,}  {reason}", flush=True)
+    if failed:
+        print(f"    dropped {failed:,}  unfeaturizable", flush=True)
+    if updated_existing[0]:
+        print(f"    updated {updated_existing[0]:,}  target refreshed in place",
+              flush=True)
+    if accounted != seen_positions:
+        raise RuntimeError(
+            f"position accounting does not close: {seen_positions:,} seen but "
+            f"{accounted:,} accounted for ({seen_positions - accounted:+,} "
+            f"unexplained). An uncounted exit was added to flush_position; "
+            f"give it a bucket in `drops` rather than letting rows vanish.")
 
     if append_mode and n_total == prior_rows:
         print("  incremental: pending positions were already cached", flush=True)

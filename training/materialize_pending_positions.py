@@ -1,51 +1,41 @@
-"""Materialize the `cache_pending_positions` backlog into `positions`.
+"""Materialize the `cache_pending_positions` backlog into `positions` COLUMNS.
 
 WHY THIS EXISTS
 ---------------
 `overnight_selfplay_discounted_outcome` is 2,275,818 value-discounted real game
-outcomes — **2.2% extreme targets, std 0.3996** — against the outcome-only
+outcomes -- 2.2% extreme targets, std 0.3996 -- against the outcome-only
 cache's 99.9% extreme. It is the only graded training signal in this corpus
-that carries no model opinion, and **76.5% of it has never reached the
-trainer**, because its positions were never written to `positions` and the
-cache builder's INNER JOIN drops them without a word.
+carrying no model opinion, and 76.5% of it has never reached the trainer,
+because its positions were never written to `positions` and the cache builder's
+INNER JOIN drops them without a word. Measured 2026-08-23: 1,746,891 pending
+keys, 1,740,014 with no positions row.
 
-That is almost certainly why value-discount looked like a dead end, and a
-strong candidate for why training makes the champion ~95 Elo worse.
+WHY COLUMNS, NOT A BLOB
+-----------------------
+The first draft of this script wrote a 24-byte packed blob, and that choice
+cost hours, because "packed" does not name a convention. Two writers in this
+repo pack the same position differently:
 
-WHAT IT WRITES, AND WHY BOTH
-----------------------------
-Each row gets a 24-byte packed state AND a 952-float feature vector, because
-`build_cache_from_labels_db.py` has no featurization path from a packed record:
+    QuoridorBoard.pack_state()   engine space, absolute
+    pack_record()                record space, vertically MIRRORED
 
-    if fv is None and packed is None:
-        fv = record_to_fv(rec, target)
-    if fv is None:
-        failed += 1; return
+They disagree on 100% of odd plies and on every asymmetric wall, across all 17
+sources. Neither is wrong; nobody had compared them. A blob forces every future
+reader to guess, and a wrong guess is invisible forever after.
 
-A packed record with no stored `feature_vec` fails EVERY row. `fv[0]` is the
-per-cycle target and is stored as 0.0, matching the builder's own convention.
+So the state goes in TYPED COLUMNS -- which is what a Turso/sqlite table is for,
+and what hard rule 1 asks for. `p0_cell` is p0's cell. There is one side, so
+there are no two sides to disagree. `position_state_columns.py` states the
+convention once; `verify_state_columns.py` PROVES it by transcribing the same
+positions along two independent paths (stored record vs replayed board) and
+asserting they are identical. Measured: 7,118 positions, all 17 sources, 100%.
 
-WHERE THE PACKED BYTES COME FROM — AND WHY NOT THE RECORD
----------------------------------------------------------
-Not from the stored JSON record. That record mixes conventions in two ways that
-are invisible when you get them wrong (see `verify_record_packing.py`):
-`turn` is engine-space while `pawn0`/`pawn1` are dataset-space, and the record
-is MIRRORED relative to the engine board (`67 = 80-13`). A mis-packed record is
-still a valid 24 bytes, still decodes, still looks like a legal game — and the
-net just learns from the wrong side. There is no failure you could see later.
-
-So the packed bytes come from REPLAY: `game_moves.move_alg` walked through
-`QuoridorBoard`, the same packer the arena importer already uses. Measured:
-100% of the pending keys are reachable this way. Replay has a visible failure
-mode (a game whose plies are not contiguous is refused, not guessed).
-
-Resumable: rows already in `positions` are skipped, so an interrupted run
-continues. Proves its own work: refuses to report success having written
-nothing, and reports exactly what it could not cover.
+This script runs that proof as a PRECONDITION, every time. It does not trust a
+note, including this one.
 
     py -3.12 training/materialize_pending_positions.py [--limit N] [--workers N]
 
-Requires TRAINING_PREP_ONLY=0.
+Requires TRAINING_PREP_ONLY=0. Resumable, and it proves its own work.
 """
 from __future__ import annotations
 
@@ -53,6 +43,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from multiprocessing import Pool
@@ -63,8 +54,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from build_feature_cache import FV_LEN, record_to_fv  # noqa: E402
-from import_arena_games import QuoridorBoard  # noqa: E402
-from no_json_in_the_data_path import packed_position_blob  # noqa: E402
+from position_state_columns import (  # noqa: E402
+    STATE_COLUMNS, ensure_columns, state_from_record,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 CANON = REPO / "training" / "data" / "canonical"
@@ -72,21 +64,22 @@ GAMES_DB = CANON / "games_turso.db"
 LABELS_DB = CANON / "labels_turso.db"
 
 BATCH = 4000
+COLS = list(STATE_COLUMNS)
+TURN_IDX = COLS.index("turn")
 
 
-def _ro(path: Path) -> str:
-    return f"file:{path}?mode=ro"
-
-
-def featurize_one(payload: str | bytes):
-    """Worker: JSON record -> feature vector bytes, or None.
+def featurize_one(payload: bytes):
+    """Worker: stored record -> (columns, feature-vector bytes), or None.
 
     `fv[0]` is the per-cycle target and is zeroed, exactly as the cache builder
-    stores it during backfill.
+    stores it during backfill. Reading the JSON that is ALREADY in the database
+    is what hard rule 1 permits at the boundary; the point of this script is to
+    stop storing it.
     """
     try:
-        rec = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        rec = json.loads(payload.decode("utf-8"))
+        cols = state_from_record(rec)
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, ValueError, TypeError):
         return None
     fv = record_to_fv(rec, 0.0)
     if fv is None:
@@ -95,48 +88,23 @@ def featurize_one(payload: str | bytes):
     if arr.size != FV_LEN:
         return None
     arr[0] = 0.0
-    return arr.tobytes()
+    return cols, arr.tobytes()
 
 
-def replayed_packed(wanted: set[str], log=print):
-    """Yield (pos_key, packed24, stm) for wanted keys, sourced from replay.
+def prove_convention(log) -> bool:
+    """Run the two-path column proof before writing anything.
 
-    A game whose plies are not contiguous from 0 cannot be replayed correctly,
-    so it is REFUSED rather than replayed from the wrong state — a wrong board
-    would produce plausible bytes for the wrong position.
+    Rule 0: the guard runs every time, not once by hand. If the record-space
+    convention ever stops holding, this refuses instead of silently writing
+    1.7M rows in the wrong orientation.
     """
-    con = sqlite3.connect(_ro(GAMES_DB), uri=True)
-    con.execute("PRAGMA query_only = 1")
-    cur = con.execute(
-        "SELECT game_id, move_num, pos_key, move_alg FROM game_moves "
-        "ORDER BY game_id, move_num"
-    )
-    seen: set[str] = set()
-    board = None
-    cur_game = None
-    expect = 0
-    broken_games = 0
-    skipping = False
-
-    for game_id, move_num, pos_key, move_alg in cur:
-        if game_id != cur_game:
-            cur_game, board, expect, skipping = game_id, QuoridorBoard(), 0, False
-        if skipping:
-            continue
-        if move_num != expect:
-            broken_games += 1
-            skipping = True
-            continue
-        expect += 1
-        if pos_key in wanted and pos_key not in seen:
-            packed = board.pack_state()
-            seen.add(pos_key)
-            yield pos_key, packed, packed[5]
-        board.apply_move(move_alg)
-
-    if broken_games:
-        log(f"  REFUSED {broken_games:,} games with non-contiguous plies "
-            f"(replay would have been from the wrong board)")
+    proof = Path(__file__).resolve().parent / "verify_state_columns.py"
+    res = subprocess.run(
+        [sys.executable, str(proof), "--per-source", "3"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    lines = (res.stdout or "").strip().splitlines()
+    log(f"convention proof: {lines[-1] if lines else (res.stderr or '').strip()}")
+    return res.returncode == 0
 
 
 def main() -> int:
@@ -150,9 +118,9 @@ def main() -> int:
     if os.environ.get("TRAINING_PREP_ONLY", "1") != "0":
         print("REFUSED: set TRAINING_PREP_ONLY=0 to do real work.", file=sys.stderr)
         return 2
-    for p in (GAMES_DB, LABELS_DB):
-        if not p.is_file():
-            print(f"missing canonical db: {p}", file=sys.stderr)
+    for path in (GAMES_DB, LABELS_DB):
+        if not path.is_file():
+            print(f"missing canonical db: {path}", file=sys.stderr)
             return 2
 
     t0 = time.time()
@@ -160,95 +128,110 @@ def main() -> int:
     def log(msg):
         print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
+    if not prove_convention(log):
+        print("REFUSED: the record->columns convention no longer holds. Writing "
+              "now would store 1.7M rows in an unknown orientation, which is "
+              "invisible afterwards. Fix position_state_columns.py first.",
+              file=sys.stderr)
+        return 1
+
     labels = sqlite3.connect(LABELS_DB)
     labels.execute("PRAGMA journal_mode = WAL")
     labels.execute("PRAGMA synchronous = NORMAL")
+    added = ensure_columns(labels)
+    if added:
+        log(f"added state columns: {', '.join(added)}")
 
-    pending = {r[0] for r in labels.execute("SELECT pos_key FROM cache_pending_positions")}
-    log(f"pending keys: {len(pending):,}")
-    if not pending:
+    total_pending = labels.execute(
+        "SELECT COUNT(*) FROM cache_pending_positions").fetchone()[0]
+    log(f"pending keys: {total_pending:,}")
+    if not total_pending:
         log("nothing to do")
         return 0
 
-    have = {r[0] for r in labels.execute(
-        "SELECT pos_key FROM positions WHERE position_data IS NOT NULL")}
-    todo = pending - have
-    log(f"already materialized: {len(pending) - len(todo):,}   to write: {len(todo):,}")
+    # The resume scan, indexed. The first draft read every pos_key in a 22 GB
+    # `positions` into a Python set; that did not finish in 12 minutes. Driving
+    # the 1.7M pending keys through the primary-key index instead: 16.5 s.
+    mark = time.time()
+    todo = [r[0] for r in labels.execute("""
+        SELECT c.pos_key FROM cache_pending_positions c
+        LEFT JOIN positions p ON p.pos_key = c.pos_key
+        WHERE p.pos_key IS NULL OR p.p0_cell IS NULL
+    """)]
+    log(f"to write: {len(todo):,}  (already done "
+        f"{total_pending - len(todo):,})  [{time.time() - mark:.0f}s]")
     if not todo:
-        log("every pending key already has a positions row")
+        log("every pending key already has state columns")
         return 0
 
-    games = sqlite3.connect(_ro(GAMES_DB), uri=True)
+    games = sqlite3.connect(f"file:{GAMES_DB}?mode=ro", uri=True)
+    games.execute("PRAGMA query_only = 1")
 
-    written = 0
-    no_record = 0
-    unfeaturizable = 0
-    batch: list[tuple[str, bytes, int]] = []
+    written = no_record = unusable = 0
     pool = Pool(args.workers)
     log(f"featurizing with {args.workers} workers")
 
-    def flush(batch):
-        nonlocal written, no_record, unfeaturizable
-        if not batch:
-            return
-        keys = [k for k, _p, _s in batch]
-        qs = ",".join("?" * len(keys))
-        recs = dict(games.execute(
-            f"SELECT pos_key, position_data FROM positions WHERE pos_key IN ({qs})",
-            keys))
-        payloads, meta = [], []
-        for key, packed, stm in batch:
-            raw = recs.get(key)
-            if raw is None:
-                no_record += 1
-                continue
-            payloads.append(bytes(raw) if isinstance(raw, (bytes, bytearray)) else raw)
-            meta.append((key, packed, stm))
-        if not payloads:
-            return
-        rows = []
-        for (key, packed, stm), fv in zip(meta, pool.map(featurize_one, payloads, 64)):
-            if fv is None:
-                unfeaturizable += 1
-                continue
-            # Hard rule 1: refuses if this is ever not a packed record.
-            rows.append((key, packed_position_blob(packed), int(stm), fv))
-        if args.dry_run or not rows:
-            written += len(rows)
-            return
-        labels.executemany(
-            "INSERT OR IGNORE INTO positions(pos_key,position_data,side_to_move,feature_vec) "
-            "VALUES (?,?,?,?)", rows)
-        labels.executemany(
-            "DELETE FROM cache_pending_positions WHERE pos_key = ?",
-            [(r[0],) for r in rows])
-        labels.commit()
-        written += len(rows)
+    set_cols = ", ".join(f"{c}=excluded.{c}" for c in COLS)
+    placeholders = ",".join("?" * len(COLS))
+    upsert = (
+        f"INSERT INTO positions(pos_key, side_to_move, feature_vec, "
+        f"{', '.join(COLS)}) VALUES (?,?,?,{placeholders}) "
+        f"ON CONFLICT(pos_key) DO UPDATE SET "
+        f"side_to_move=excluded.side_to_move, feature_vec=excluded.feature_vec, "
+        f"{set_cols}"
+    )
 
     try:
-        for key, packed, stm in replayed_packed(todo, log=log):
-            batch.append((key, packed, stm))
-            if len(batch) >= BATCH:
-                flush(batch)
-                batch = []
-                if written and written % 40_000 < BATCH:
-                    rate = written / max(1e-9, time.time() - t0)
-                    left = (len(todo) - written) / max(1e-9, rate)
-                    log(f"  {written:,}/{len(todo):,}  {rate:,.0f}/s  "
-                        f"ETA {left/60:.0f} min")
-                if args.limit and written >= args.limit:
-                    break
-        flush(batch)
+        for start in range(0, len(todo), BATCH):
+            keys = todo[start:start + BATCH]
+            qs = ",".join("?" * len(keys))
+            recs = dict(games.execute(
+                f"SELECT pos_key, position_data FROM positions "
+                f"WHERE pos_key IN ({qs})", keys))
+            payloads, order = [], []
+            for key in keys:
+                raw = recs.get(key)
+                if raw is None:
+                    no_record += 1
+                    continue
+                blob = (bytes(raw) if isinstance(raw, (bytes, bytearray, memoryview))
+                        else str(raw).encode("utf-8"))
+                payloads.append(blob)
+                order.append(key)
+            rows = []
+            for key, out in zip(order, pool.map(featurize_one, payloads, 64)):
+                if out is None:
+                    unusable += 1
+                    continue
+                cols, fv = out
+                # side_to_move equals `turn` in 100% of 4,000 sampled corpus
+                # rows, so the two agree by construction rather than by luck.
+                rows.append((key, cols[TURN_IDX], fv, *cols))
+            if rows and not args.dry_run:
+                labels.executemany(upsert, rows)
+                labels.executemany(
+                    "DELETE FROM cache_pending_positions WHERE pos_key = ?",
+                    [(r[0],) for r in rows])
+                labels.commit()
+            written += len(rows)
+            if written and (start // BATCH) % 10 == 0:
+                rate = written / max(1e-9, time.time() - t0)
+                left = (len(todo) - written) / max(1e-9, rate)
+                log(f"  {written:,}/{len(todo):,}  {rate:,.0f}/s  "
+                    f"ETA {left / 60:.0f} min")
+            if args.limit and written >= args.limit:
+                break
     finally:
         pool.close()
         pool.join()
 
-    remaining = labels.execute("SELECT COUNT(*) FROM cache_pending_positions").fetchone()[0]
+    remaining = labels.execute(
+        "SELECT COUNT(*) FROM cache_pending_positions").fetchone()[0]
     elapsed = time.time() - t0
-    log(f"written {written:,} in {elapsed/60:.1f} min "
-        f"({written/max(1e-9,elapsed):,.0f}/s)")
+    log(f"written {written:,} in {elapsed / 60:.1f} min "
+        f"({written / max(1e-9, elapsed):,.0f}/s)")
     log(f"  no record in games db : {no_record:,}")
-    log(f"  unfeaturizable        : {unfeaturizable:,}")
+    log(f"  unusable record       : {unusable:,}")
     log(f"  pending remaining     : {remaining:,}")
 
     # Prove it did something. Every component in this project that ate months
@@ -256,9 +239,9 @@ def main() -> int:
     if written == 0:
         print("FAILED: wrote 0 rows while work remained", file=sys.stderr)
         return 1
-    if not args.dry_run and not args.limit and remaining >= len(pending):
-        print(f"FAILED: pending did not shrink ({len(pending):,} -> {remaining:,})",
-              file=sys.stderr)
+    if not args.dry_run and not args.limit and remaining >= total_pending:
+        print(f"FAILED: pending did not shrink ({total_pending:,} -> "
+              f"{remaining:,})", file=sys.stderr)
         return 1
     return 0
 
