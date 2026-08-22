@@ -1,15 +1,104 @@
-## In flight RIGHT NOW (2026-08-22 15:21)
-- **Cycle 8 gauntlet running** — the FIRST cycle seeded from the champion after
-  the 5b.3 fix. Watch `training/runs/flywheel/loop.log`.
-  PREDICTION MADE BEFORE THE RESULT: `gate_elo ~= seed - champion`, so with a
-  +92.5 seed instead of +31.3 this should land NEAR 0, not -61. If it lands at
-  -61 anyway the seed was not the cause and backlog 5b.3 is WRONG.
-- **Three unmerged engine branches, each needs `gate.py`:**
-    `perf/qsearch-no-reflood`  6.7+6.2+6.3, node-parity verified, gate together
-    `perf/tm-increment`        increment TM + 250ms transport margin
-    `perf/ponder-lazy-smp`     pondering was DEAD above 1 thread; 4t = 2.9x
-  Command: `py -3.12 tools/binary_match/gate.py CANDIDATE.exe BASELINE.exe`
-  The box must be FREE — a timed gate on a busy box measures the box.
+## In flight RIGHT NOW (2026-08-22 17:20)
+
+**TWO SESSIONS ARE WORKING THIS BOX.** Peer session `engine-05` is doing file
+edits; it owns `TRAINING_RESET_BACKLOG.md`. This session owns `STATE.md`,
+`LEDGER.md` and `engine/`. Coordinate before starting compute — check
+`Get-CimInstance Win32_Process | ? CommandLine -match 'cargo|gate|flywheel'`.
+
+- **Null-control gate running** (started 17:07) — `perf/ponder-lazy-smp`
+  @ 8fd5f60 vs main @ 51a93d9. This is a REGRESSION CHECK, not an Elo claim:
+  `gate.py` runs 1 thread with pondering off, and at `threads <= 1`
+  `think_with_threads` clears the Lazy SMP state and calls `think()` — the
+  exact old call. A 0.50 here means "not measured", never "no gain".
+  Read the A/B nodes-per-move parity too; if it is not ~1.0000 the fix
+  changed a decision somewhere.
+
+- **The flywheel loop is DEAD** and cycle 8 is lost. It died at 15:29:59 as a
+  child of the chat session that launched it, 519/1000 games into the rung-1
+  gauntlet. The `ENGINE CRASH ... exit=1` line in loop.log is TEARDOWN, not an
+  engine bug — the stderr tail was never written because the writer died
+  mid-record, and exit 1 is not a Rust panic's 101. Do not hunt it.
+  **Start any future loop detached, or it dies with the session.**
+
+## CYCLE 8 FALSIFIED THE SEED HYPOTHESIS — read before touching training
+
+Cycle 8 trained **from the champion itself** (`net_9534c43053d1.bin`, loop.log
+line 9023) and gated against that same champion. The 5b.3 guard worked: it
+refused the deficient `pending_seed.bin`.
+
+    519 games   score 0.3661   lb95 0.3246   =>  -95.4 Elo (lb95 -127.3)
+
+The pre-registered prediction was "near 0, not -61". It landed at **-95**.
+`gate_elo ~= seed - champion` is WRONG. **The training step itself takes the
+best net available and makes it ~95 Elo worse.** Keep the 5b.3 guard — it
+prevents a real pathology — but do not credit it as a fix and do not spend more
+cycles on seed selection.
+
+Corroboration from the same run: epoch 2 train loss ROSE 0.37355 -> 0.41380
+while the trainer logged "** new best val_loss" throughout. The metric being
+optimised improved as strength collapsed.
+
+This promotes **5b.0** to the only remaining suspect, and `engine-05` has now
+implemented it in `d604f269`: the label denylist is inverted to a COMPOSING
+allowlist (`--allow-source-suffix=_outcome` AND the old denylist, because the
+suffix allowlist alone re-admits `oracle_selfplay_outcome`, which is 99.7% P0
+wins over 14,069 games). Sampled on 400k rows: 43.6% model opinion -> 0.0%.
+**Not yet run.** It needs a cache rebuild and a cycle to validate, and it drops
+label volume ~44% — that spend is the user's call, and neither session has
+started it.
+
+## ENGINE: pondering, measured both ways (2026-08-22)
+
+Driving `titanium session` exactly as an arena does — plain `go`, never
+`go infinite` / `ponderhit` / `stop`:
+
+    main @ 51a93d9   threads=1   ponderNodes ~250,000   ponderMs 250    exit 0
+    main @ 51a93d9   threads=4   ponderNodes        14   ponderMs   0    exit 0
+    fix  @ 8fd5f60   threads=1   ponderNodes ~212,000   helpers []      exit 0
+    fix  @ 8fd5f60   threads=4   ponderNodes ~419,000   helpers alive   exit 0
+
+Above one thread main was not slow, it was a **busy spin**: 14 chunks, 14
+nodes, 0 ms, burning the opponent's clock for nothing. **No crash and no hang
+in either build** — the failure is silent, which is why it survived. Guarded by
+three tests in `session.rs`; `helper_nodes` non-empty at 4 threads is the
+categorical witness, so the guard cannot flake on a busy box.
+
+Auto-pondering already needs no ponder protocol: after every `bestmove` the
+session applies its own move and issues `GoInfinite` itself whenever
+`TITANIUM_PONDERING != "0"`.
+
+## Three unmerged engine branches, each needs a gate on a FREE box
+
+    perf/ponder-lazy-smp    @ 8fd5f60, v19.8.4 -- null gate running now,
+                            merge on mechanism + the table above
+    perf/qsearch-no-reflood 6.7+6.2+6.3, node-parity verified -- gate.py CAN
+                            see this one (pure speed, shows in the 10 ms half)
+    perf/tm-increment       increment TM + 250 ms transport margin -- gate.py
+                            CANNOT see it: it runs fixed nodes / fixed
+                            movetime and never a game clock with increment.
+                            Needs its own clock harness or it gates as a null.
+
+Merge order agreed with `engine-05`: ponder first (it has the measured effect),
+then it rebases the other two — all three touch `Cargo.toml` lineage from main.
+
+## OPEN, decided 2026-08-22: measure the opening book, do not guess
+
+The native session leaves the book at `OpeningBookMode::Off` permanently --
+`session.rs` and `main.rs` never call `set_opening_book`. `src/wasm.rs` sets
+`Order`. **So the arena bot and the website are not the same engine**, and
+which is stronger has never been measured.
+
+Decision: change nothing until there is a number. Gate book-`Order` vs
+book-`Off` on the native session when the box is free, then set the arena
+default from the result.
+
+Related and already handled: `TITANIUM_BOOK_MODE` is set by nine Python call
+sites (`training/engine_session.py:148` and friends) and read by NOTHING in
+the engine, which reads `TITANIUM_BOOK_DB`. Every one of those harnesses
+believed it had switched the book off. It is harmless only by luck, because
+the native default is already Off. The new startup audit in
+`strength_integrity.rs` now reports any unrecognised `TITANIUM_*` variable,
+so the next dead knob announces itself instead of waiting to be noticed.
 
 ## Merged to main (2026-08-21)
 - `286c4c4` **6.15 eval score bands** — proven now outranks guessed, enforced by

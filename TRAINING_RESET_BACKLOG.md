@@ -230,6 +230,138 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   (or single-teacher), not a pooled mean. That is the concrete form of "provenance
   must be first class".
 
+### Phase 12 — The corpus, measured end to end (2026-08-23)
+
+Phase 5b asked why the gate disagrees with the loss. This phase answers a
+different question that turned out to matter more: **what is actually in the
+training set, and what reaches the trainer.** Every number below is measured,
+not inferred, and two of my own hypotheses are recorded as refuted.
+
+**12.0 — The result that reframes everything.** Cycle 8 trained FROM the
+champion (`net_9534c43053d1.bin`, loop.log:9023) and gated against that same
+champion: **519 games, 0.3661, lb95 0.3246 = -95.4 Elo (lb95 -127.3)**. The
+pre-registered prediction was "near 0". `gate_elo ~= seed - champion` is WRONG.
+Keep the 5b.3 seed guard — it prevents a real pathology — but do not credit it
+as the fix. The training STEP takes the best net available and makes it ~95 Elo
+worse.
+
+**12.1 — The outcome-only allowlist is a trap. DO NOT TRAIN ON IT AS BUILT.**
+Built the cache from d604f269 and measured its targets against the cache it
+replaces:
+
+    OLD (denylist)      n=4,020,622   extreme(0/1) = 46.0%   std 0.4473
+    NEW (outcome-only)  n=  433,676   extreme(0/1) = 99.9%   std 0.4994
+
+        bucket            OLD      NEW
+        [0.000,0.001)    16.8%    47.9%
+        [0.001,0.250)    23.1%     0.0%
+        [0.250,0.750)     7.8%     0.1%
+        [0.750,0.999)    23.1%     0.0%
+        [0.999,1.010)    29.2%    52.0%
+
+The middle of the distribution is gone, and the cause is structural rather than
+a bug: **outcomes are binary, so the graded signal came entirely from the
+`*_engine` / `*_search` / `*_nn` labels the allowlist removes.** Removing
+self-distillation and removing the only continuous target are the same act.
+Training this would have deepened the -95 and we would have concluded the label
+theory was wrong. Cache kept at `training/runs/flywheel/cache_outcome_only` as
+the record.
+
+**12.2 — The graded signal already exists and is 76.5% unplumbed. THIS IS THE
+LEAD.** `overnight_selfplay_discounted_outcome`, 2,275,818 rows, is
+value-discounted REAL outcomes: **2.2% extreme, mean 0.5071, std 0.3996**, with
+48.5% in (0.001,0.25) and 47.9% in (0.75,0.999). Graded targets derived from
+game results, carrying zero model opinion — exactly what an outcome-only corpus
+needs, already in the database.
+
+    total rows        2,275,818
+    joinable            535,801   (23.5%)
+    NOT materialized  1,740,017   (76.5%)
+
+That 1,740,017 is EXACTLY the cache builder's inner-join loss, and
+`_check_pending_sources.py` confirms the pending queue is 1,740,029 of
+1,740,029 this one source. Its positions were never written to `positions`.
+**This also explains why value-discount looked like a dead end**: the labels
+were imported, the positions behind them never were, so almost none of them
+ever reached training.
+
+Sampled 3,000 pending keys against `games_turso.db`: **100% recoverable**,
+`position_data` present, mean 6,247 bytes.
+
+**12.3 — Materialization design constraint, found before it cost five hours.**
+`build_cache_from_labels_db.py` has NO featurization path from a packed record:
+
+    if fv is None and packed is None:
+        fv = record_to_fv(rec, target)
+    if fv is None:
+        failed += 1; return
+
+So a packed `position_data` with no stored `feature_vec` fails EVERY row. Any
+materializer must write BOTH the 24-byte packed state AND the 952-float
+feature vector. Storage 24 + 3808 = 3,832 B/row = ~6.7 GB for 1.74M, versus
+~17.5 GB if the JSON were copied through. Featurization is the dominant cost
+(~109/s measured single-threaded = ~4.4 h); it parallelises and should.
+
+**12.4 — A second silent drop, LOCALIZED BUT NOT IDENTIFIED.** Of 1,369,468
+joinable positions, only 433,676 were cached. The other **935,792 vanish inside
+`flush_position` and are NOT counted** — the build reported "0 failed", because
+`failed` is only incremented on the featurization path. The remaining exits are
+both bare `return`s: `resolve_position_label_bundle` returning None (including
+`loss_weight <= 0.0`), or `position_data` failing both the 24-byte check and
+the JSON fallback. **Instrument the early returns before theorising.** I guessed
+once and was wrong (12.6).
+
+**12.5 — Hard rule 1 was never enforced, only written.** `positions.position_data`
+is 100% JSON: 20,000 rows sampled, zero packed. The rule has been in CLAUDE.md
+since JSON was identified as the reason the games DB is 33 GB, and nothing in
+the code refuses a JSON write. Added `training/no_json_in_the_data_path.py`:
+`packed_position_blob()` returns a 24-byte packed record unchanged and RAISES on
+JSON, with an error naming the size cost at 1.7M rows. It deliberately does not
+convert silently — a silent conversion would be one more thing quietly doing
+something other than what the caller asked. `audit_existing()` reports the
+historical violation so it can be ratcheted down rather than tolerated. TODO:
+wire it into every writer, starting with `db_import.py:854`.
+
+**12.6 — Two of my own hypotheses, refuted. Recorded so nobody repeats them.**
+  * *"The row loss is mixed pool outcomes losing their engine anchor."*
+    Mechanism is real — `resolve_pool_selfplay_target` needs a confident anchor
+    for a mixed outcome and `_pool_engine_anchor` reads only `soft` rows, which
+    the allowlist empties. Magnitude is wrong by two orders of magnitude:
+    **10,206 of 598,065** joinable pool `*_outcome` rows are mixed (1.7%).
+    Keeping their fractional mean recovers ~10k rows and negligible graded
+    signal (mean 0.5024, std 0.2216). NOT the fix.
+  * *"`TITANIUM_OPENING_TEMPERATURE` / `TITANIUM_SEARCH_SEED` are read by no
+    Rust, so generation temperature is broken."* Read by no Rust — TRUE. Broken
+    — FALSE. `worker.py:385` documents them as provenance-only and the real
+    sampling happens in Python via `choose_root_move_by_temperature` over the
+    root scores the one real search already produced. Benign. Do not re-raise.
+
+**12.7 — Generation DOES implement the DAG-temperature design; the risk is
+silent degradation.** `opening_temperature_for_move` gives temperature only
+when `prefix_known`, and sets `novelty_reached` the moment a game leaves known
+territory, after which temperature is 0.0 for the rest of the game — temperature
+on known branches, deterministic once novel, which is the intended design.
+`opening_exploration=True` is the default (matchup.py:45,67) and
+`opening_prefix_index.db` exists (23.7 MB). BUT `_opening_prefix_index()`
+returns None SILENTLY on two paths — module ImportError, or DB not found at
+either candidate path — and generation then degrades to a fixed 16-ply window
+that ignores the DAG entirely. Same disease as the rest of this file: it does
+not fail, it quietly does something weaker. **Make that fallback announce
+itself**, and record which mode a generation run actually used.
+
+**12.8 — External reference: zquoridor.** `github.com/gitzambrano/zquoridor`,
+C++17. Played 2026-08-23: the user cannot beat Titanium at 1 s/move but beat
+zquoridor at MAX strength decisively (zquoridor 0/10 walls and distance 8 vs
+human 3/10 and distance 0; it shuffled d4/d5 at 0% for the last five plies).
+**Architecture is not evidence — do not copy their design on the strength of
+their README.** Worth stealing on their own merits and gating like anything
+else: accumulator width 256 (ours is NET_H=64), SCReLU (ours is `clamp(0,1)`),
+and QAT (ours is post-hoc i16). Their "+46.9 +/- 23.5 Elo" is measured against
+their OWN alpha-beta, not any external engine, at one time control on one
+machine, and costs 9x speed (41k vs 359k nps). Their CAT is "Corridor Attention
+Table", the identical coined name and role as ours; our repo is public;
+direction and timing unverified — do not assert it without commit histories.
+
 ### Phase 11 — The increment never reached the engine (2026-08-22)
 
 - **11.1 FIXED (Python side).** `engine_session.py` sent the increment
