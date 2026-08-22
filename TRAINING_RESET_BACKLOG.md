@@ -230,6 +230,83 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   (or single-teacher), not a pooled mean. That is the concrete form of "provenance
   must be first class".
 
+### Phase 11 — The increment never reached the engine (2026-08-22)
+
+- **11.1 FIXED (Python side).** `engine_session.py` sent the increment
+  POSITIONALLY at two call sites:
+      self._send(f"go rem {remaining_sec} {increment_sec}")   ->  "go rem 180 2"
+  The engine's `go` parser is keyword-driven. `rem` consumes 180; the trailing
+  bare `2` falls to the generic numeric arm and lands in `time_sec`; and
+  `rem_arg` then takes precedence over `time_sec` when choosing the allocator.
+  So the increment was parsed into a dead variable and discarded silently.
+  Source-definitive: `inc_arg` is set ONLY by the `inc` keyword, and
+  `inc_ms = inc_arg.unwrap_or(0.0)`.
+  **CONSEQUENCE: every match ever run with `--increment-sec` was played as
+  SUDDEN DEATH.** Any result attributed to increment behaviour is void.
+  Both sites now send `go rem {rem} inc {inc}`.
+- **11.2 OPEN (engine side, Rule 0).** A bare number following `rem` should be a
+  LOUD ERROR naming `inc`, not absorbed. It is currently DEAD — `rem` always
+  overrides `time_sec` — so refusing breaks no working caller, and it is the
+  only thing that stops this recurring. Needs the engine worktree.
+- **11.3 This is the THIRD instance of one disease this week.** A value the
+  caller sets that the callee never reads, failing silently and forever:
+      TITANIUM_BOOK_MODE   19 Python call sites, no Rust consumer  (10.1)
+      ponderhit TIME_MS    documented ms, parsed as seconds        (8.1)
+      go rem <sec> <inc>   increment parsed into a dead variable   (11.1)
+  In every case the NAME promised something the code never did, and nothing
+  cross-checked the two sides. The generalisable guard is the one suggested for
+  the strength auditor: report RESOLVED values, not observed ones. A line
+  reading `rem=180 inc=0 (IGNORED trailing "2" -- did you mean "inc 2"?)` would
+  have caught this on its first run.
+- **11.4 CONSEQUENCE FOR GATING `perf/tm-increment`.** `gate.py` hardcodes
+  `--fixed-nodes 3000` and `--fixed-movetime-sec 0.01`; the harness only calls
+  `go_remaining_detailed` when BOTH are None. So neither standard gate hands the
+  engine a game clock and neither can see an increment change — a run would
+  return ~0.50 meaning "not measured", which is the same failure as
+  "fixed movetime was capped at depth 1". A clock gate needs
+  `--clock-sec N --increment-sec M` with neither fixed budget set, AND 11.1
+  fixed, or it measures nothing. (Caught by the second session before I gated
+  it on a null test.)
+
+### Phase 10 — Opening book: a dead env var and a config split (2026-08-22)
+
+Found by a second session auditing TITANIUM_* environment variables; recorded
+here because Phase-10 items are mine to track.
+
+- **10.1 `TITANIUM_BOOK_MODE` is set by NINE Python call sites and read by
+  NOTHING in the engine.** The engine reads `TITANIUM_BOOK_DB`. Verified:
+  `grep -rl TITANIUM_BOOK_MODE --include=*.rs src/` returns only the new
+  strength_integrity auditor -- no consumer. So `training/engine_session.py:148`
+  and its siblings believe they are switching the opening book off, and never
+  have. Every harness that thought it controlled the book has been running
+  whatever the default is.
+- **10.2 The deployments differ, but NARROWER than first stated. Verified
+  independently 2026-08-22 before recording, and the first phrasing was wrong.**
+  NOT "native has no opening book". Both paths apply the hardcoded root denial
+  filter: `order_moves_prior` calls `opening_move_would_be_denied` at ply 0 for
+  every legal move and scores denied ones at `i32::MIN / 4`, REGARDLESS of book
+  mode. That is opening knowledge and it is always on.
+  The real difference is the DB-driven layer on top:
+      native (`titanium::mod.rs`, `search_impl.rs`)  OpeningBookMode::Off
+      wasm   (`src/wasm.rs`, 4 call sites)           OpeningBookMode::Order
+  So the WEBSITE additionally gets book-driven move ORDERING from
+  `TITANIUM_BOOK_DB`; the native/arena path does not. Still an unmeasured fork
+  in what "the engine" means -- just a smaller one than "book vs no book".
+  DECIDE which is correct, set it in ONE place, and gate it if not obviously
+  neutral.
+  SEPARATE THING, do not conflate: the loop's generation log prints `book=6`,
+  but that is the PYTHON game factory's own book logic, not the engine's mode.
+  Three different mechanisms share the word "book" here.
+- **10.3 The dead variable is why 10.1 survived.** A setting that is written but
+  never read fails SILENTLY and forever: the Python looks correct, the engine
+  looks correct, and only a cross-check of both sides finds it. Same family as
+  the leaking denylist (5b.0) and the `TIME_MS`-means-seconds bug (8.1): the
+  name promised something the code never did.
+  GUARD, once the strength auditor lands: it already reports unrecognised
+  `TITANIUM_*` variables, which is precisely what would have caught this. Extend
+  the same idea to the PYTHON side -- a harness that sets a `TITANIUM_*` the
+  engine does not read should fail loudly, not shrug.
+
 ### Phase 9 — Corrections to earlier conclusions (2026-08-22)
 
 - **9.1 The "ENGINE CRASH exit=1" at 15:29:59 was TEARDOWN, not an engine bug.**

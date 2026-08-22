@@ -10,6 +10,7 @@ whole game reuses one process per side instead of one process per ply.
 Wire protocol (see engine/src/titanium/session.rs):
   position MOVES...   -> "ready N"      (cheap incremental apply if it extends)
   go TIME_SEC          -> "info json {...}" then "bestmove MOVE"
+  go rem REMAINING_SEC -> position-aware move budget from remaining clock, then same
   quit                 -> process exits
 
 Weights are loaded once at process start (env TITANIUM_NET_WEIGHTS_PATH) and
@@ -25,7 +26,9 @@ any per-move timing.
 from __future__ import annotations
 
 import os
+import collections
 import queue
+import time
 import subprocess
 import json
 import sys
@@ -134,22 +137,35 @@ def _apply_engine_process_priority(proc: subprocess.Popen) -> None:
 class EngineSession:
     def __init__(
         self,
-        engine: str,
+        engine: str | None,
         weights: Path | None,
         threads: int = 1,
         engine_bin: Path | None = None,
+        pondering: bool | None = None,
+        extra_env: dict[str, str] | None = None,
     ):
         env = os.environ.copy()
         env["TITANIUM_BOOK_MODE"] = "off"
+        if pondering is not None:
+            env["TITANIUM_PONDERING"] = "1" if pondering else "0"
         if weights is not None and Path(weights).is_file():
             env["TITANIUM_NET_WEIGHTS_PATH"] = str(Path(weights).resolve())
         else:
             env.pop("TITANIUM_NET_WEIGHTS_PATH", None)
+        # Per-side overrides. Lets one binary be gated against itself with a
+        # single setting flipped, so the comparison cannot be contaminated by a
+        # build difference — the failure mode that made several gates
+        # uninterpretable.
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
         binary = Path(engine_bin) if engine_bin is not None else ENGINE_BIN
-        cmd = [str(binary), "session", "--engine", engine]
+        env = dict(env) if env else dict(os.environ)
+        # A panic with no backtrace tells us the engine died, not where.
+        env.setdefault("RUST_BACKTRACE", "1")
+        cmd = [str(binary), "session"]
         if threads > 1:
             cmd += ["--threads", str(threads)]
-        self.engine = engine
+        self.engine = "default"
         self._applied: list[str] = []
         self._proc = subprocess.Popen(
             cmd,
@@ -157,14 +173,41 @@ class EngineSession:
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
         _apply_engine_process_priority(self._proc)
         self._q: "queue.Queue[str]" = queue.Queue()
+        self._stderr: "collections.deque[str]" = collections.deque(maxlen=400)
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+        # An unread stderr pipe eventually fills and blocks the writer, so this
+        # must be drained whether or not anyone reads the buffer.
+        self._err_reader = threading.Thread(target=self._read_err_loop, daemon=True)
+        self._err_reader.start()
+
+    def _read_err_loop(self) -> None:
+        try:
+            stderr = self._proc.stderr
+            if stderr is None:
+                return
+            for line in stderr:
+                self._stderr.append(line.rstrip())
+        except Exception:
+            pass
+
+    def stderr_tail(self, n: int = 40) -> list[str]:
+        """Last stderr lines -- the panic message, when there is one."""
+        return list(self._stderr)[-n:]
+
+    @property
+    def exit_code(self):
+        """None while running; the process exit status once it has died."""
+        try:
+            return self._proc.poll()
+        except Exception:
+            return None
 
     def _read_loop(self) -> None:
         try:
@@ -177,10 +220,23 @@ class EngineSession:
             pass
 
     def _readline(self, timeout: float) -> Optional[str]:
-        try:
-            return self._q.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        # Poll in slices so a dead engine is noticed at once instead of after the
+        # full deadline. A crash used to burn `remaining + 20s` of wall clock and
+        # then get scored as an ordinary loss on time.
+        deadline = time.monotonic() + timeout
+        while True:
+            slice_s = min(0.25, max(0.0, deadline - time.monotonic()))
+            try:
+                return self._q.get(timeout=slice_s if slice_s > 0 else 0.01)
+            except queue.Empty:
+                pass
+            if self._proc.poll() is not None:
+                try:
+                    return self._q.get_nowait()
+                except queue.Empty:
+                    return None
+            if time.monotonic() >= deadline:
+                return None
 
     def _send(self, cmd: str) -> bool:
         try:
@@ -190,6 +246,14 @@ class EngineSession:
             return True
         except Exception:
             return False
+
+    @property
+    def pid(self) -> Optional[int]:
+        """OS pid of the engine process, for resource sampling."""
+        try:
+            return self._proc.pid
+        except Exception:
+            return None
 
     def alive(self) -> bool:
         return self._proc.poll() is None
@@ -207,6 +271,32 @@ class EngineSession:
             self._applied = list(moves)
             return True
         return False
+
+    def reset(self, *, timeout: float = 30.0) -> bool:
+        if not self.alive() or not self._send("reset"):
+            return False
+        line = self._readline(timeout)
+        if line and line.startswith("ready"):
+            self._applied.clear()
+            return True
+        return False
+
+    def go_nodes(self, nodes: int, *, overhead_sec: float = 20.0) -> Optional[str]:
+        """Search from the already-synced position using a fixed node budget."""
+        if not self.alive():
+            return None
+        if not self._send(f"go nodes {nodes}"):
+            return None
+        deadline = max(overhead_sec, 10.0)
+        while True:
+            line = self._readline(deadline)
+            if line is None:
+                return None
+            if line.startswith("bestmove "):
+                tok = line.split()[1]
+                return None if tok == "(none)" else tok
+            if line.startswith("error"):
+                return None
 
     def go(self, time_sec: float, *, overhead_sec: float = 20.0) -> Optional[str]:
         """Search from the already-synced position. Returns the chosen move,
@@ -228,12 +318,111 @@ class EngineSession:
                 return None
             # "info json ..." or other diagnostics -- keep waiting for bestmove
 
+    def go_remaining(
+        self,
+        remaining_sec: float,
+        increment_sec: float = 0.0,
+        *,
+        overhead_sec: float = 20.0,
+    ) -> Optional[str]:
+        """Allocate a move from remaining time plus a per-move increment."""
+        if not self.alive():
+            return None
+        # Keyword, not positional -- see go_remaining_detailed. A trailing bare
+        # number is silently discarded by the engine's parser.
+        if not self._send(f"go rem {remaining_sec} inc {increment_sec}"): 
+            return None
+        # Deadline must accommodate the full remaining clock plus overhead.
+        deadline = max(remaining_sec + overhead_sec, 10.0)
+        while True:
+            line = self._readline(deadline)
+            if line is None:
+                return None
+            if line.startswith("bestmove "):
+                tok = line.split()[1]
+                return None if tok == "(none)" else tok
+            if line.startswith("error"):
+                return None
+
+    def go_nodes_detailed(self, nodes: int, *, overhead_sec: float = 20.0) -> dict:
+        """Search exactly a fixed node budget and return info plus bestmove."""
+        result: dict = {"bestmove": None, "info": {}, "raw_info": []}
+        if not self.alive() or not self._send(f"go nodes {nodes}"):
+            return result
+        deadline = max(overhead_sec, 10.0)
+        while True:
+            line = self._readline(deadline)
+            if line is None:
+                return result
+            if line.startswith("info json "):
+                raw = line[len("info json "):]
+                result["raw_info"].append(raw)
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        result["info"] = parsed
+                except json.JSONDecodeError:
+                    pass
+            elif line.startswith("bestmove "):
+                tok = line.split()[1]
+                result["bestmove"] = None if tok == "(none)" else tok
+                return result
+            elif line.startswith("error"):
+                return result
+
     def go_detailed(self, time_sec: float, *, overhead_sec: float = 20.0) -> dict:
         """Return the final info JSON plus bestmove without changing go()."""
         result: dict = {"bestmove": None, "info": {}, "raw_info": []}
         if not self.alive() or not self._send(f"go {time_sec}"):
             return result
         deadline = max(time_sec + overhead_sec, 10.0)
+        while True:
+            line = self._readline(deadline)
+            if line is None:
+                return result
+            if line.startswith("info json "):
+                raw = line[len("info json "):]
+                result["raw_info"].append(raw)
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        result["info"] = parsed
+                except json.JSONDecodeError:
+                    pass
+            elif line.startswith("bestmove "):
+                tok = line.split()[1]
+                result["bestmove"] = None if tok == "(none)" else tok
+                return result
+            elif line.startswith("error"):
+                return result
+
+    def go_remaining_detailed(
+        self,
+        remaining_sec: float,
+        increment_sec: float = 0.0,
+        *,
+        overhead_sec: float = 20.0,
+    ) -> dict:
+        """Use engine allocation from remaining time and per-move increment."""
+        result: dict = {"bestmove": None, "info": {}, "raw_info": []}
+        # `inc` is a KEYWORD, not a positional. The engine's `go` parser is
+        # keyword-driven: `rem` consumes its value, and a trailing bare number
+        # falls through to the generic numeric arm and lands in `time_sec` --
+        # which `rem_arg` then overrides. So `go rem 180 2` parsed the increment
+        # into a dead variable and discarded it SILENTLY.
+        #
+        # Every match run with --increment-sec before 2026-08-22 was therefore
+        # played as sudden death, and any result attributed to increment
+        # behaviour is void. Same disease as TITANIUM_BOOK_MODE: a value the
+        # caller sets that the callee never reads.
+        if not self.alive() or not self._send(
+            f"go rem {remaining_sec} inc {increment_sec}"
+        ): 
+            return result
+        # Deadline must accommodate the full remaining clock plus overhead,
+        # not an arbitrary 60s cap. With 3-minute games the engine can legitimately
+        # think for 2+ minutes on a single critical move.
+        deadline = max(remaining_sec + overhead_sec, 10.0)
         while True:
             line = self._readline(deadline)
             if line is None:
