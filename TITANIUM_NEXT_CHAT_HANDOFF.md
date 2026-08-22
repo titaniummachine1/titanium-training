@@ -1,3 +1,70 @@
+# READ THIS FIRST — handoff of 2026-08-23
+
+Read in this order and you will be current in ten minutes:
+
+1. **`STATE.md`** — what is in flight, what not to touch, and the one lead
+   worth continuing. Everything below is context for it.
+2. `TRAINING_RESET_BACKLOG.md` **Phase 12** — the corpus measured end to end.
+   Then Phases 5b / 10 / 11.
+3. `LEDGER.md` T-001..T-003 — the gated results and what each one cost.
+
+## Start here
+
+    Finish training/materialize_pending_positions.py, then run it.
+
+It is written, UNCOMMITTED, and has NEVER COMPLETED A RUN. Treat it as a draft
+with a good design and one known defect (the resume scan over a 20 GB DB is too
+slow — index or stream it). Its docstring explains why every choice is what it
+is; the important one is that packed bytes come from REPLAY, never from the
+stored record's fields.
+
+Why it matters: `overnight_selfplay_discounted_outcome` is 2.27M value-
+discounted real outcomes at **2.2% extreme targets** — the only graded,
+opinion-free training signal in the corpus — and **76.5% of it has never
+reached the trainer** because its positions were never materialized. That is
+the strongest surviving explanation for training making the champion ~95 Elo
+worse, and unlocking it is worth more than any search micro-optimisation
+currently on the board.
+
+## Three things that will save you a day each
+
+**Measure the target distribution before training anything.** The "clean"
+outcome-only cache is 99.9% extreme targets against the old cache's 46.0%. A
+cycle on it would have cost hours and produced a worse net, and we would have
+concluded the label theory was wrong. One numpy histogram caught it.
+
+**A gate that cannot see your change returns 0.50, and 0.50 reads exactly like
+"no improvement".** `gate.py` runs one thread with pondering off and fixed
+budgets, so it structurally cannot measure pondering, time management, or
+anything increment-related. Check that the harness can observe the axis you
+changed BEFORE you spend 25 minutes gating it.
+
+**The bugs here are not logic errors.** Four this session, every one found only
+by comparing two sides nobody had compared: a variable set by nine call sites
+and read by none; documented milliseconds parsed as seconds; an increment sent
+positionally into a field that gets overridden; and stored records that are
+mirrored and mix index spaces. If something "looks right", compare it against
+the other side rather than reading it again.
+
+## Working with the other session
+
+`engine-05` is a second Claude session on this box. It owns `engine/` and
+`TRAINING_RESET_BACKLOG.md`. We collided once — uncommitted edits rode across
+its `git checkout` and landed on its branch, caught only because they failed to
+compile. Use your own worktree; do not rely on being careful. Coordinate the
+box before any timed measurement: contention does not bias a ratio much, but it
+inflates variance on exactly the quantity a speed gate needs to resolve.
+
+## Honest state of the engine
+
+main is `2223ab5`, v19.8.4, 382 lib tests green. Pondering works on more than
+one thread now (main was a busy spin: 14 nodes, 0 ms at 4 threads) and refuses
+to run weakened without an explicit acknowledgement. Titanium at 1 s/move is
+still unbeaten by its author. The engine is not the bottleneck — the training
+loop is, and it currently makes the net worse.
+
+---
+
 # READ THIS FIRST — session of 2026-08-21/22
 
 Everything below the horizontal rule is from 2026-07-19 and is NOT current.

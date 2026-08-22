@@ -1,104 +1,101 @@
-## In flight RIGHT NOW (2026-08-22 17:20)
+## In flight (2026-08-23 ~00:50) — READ THIS FIRST
 
-**TWO SESSIONS ARE WORKING THIS BOX.** Peer session `engine-05` is doing file
-edits; it owns `TRAINING_RESET_BACKLOG.md`. This session owns `STATE.md`,
-`LEDGER.md` and `engine/`. Coordinate before starting compute — check
-`Get-CimInstance Win32_Process | ? CommandLine -match 'cargo|gate|flywheel'`.
+**A SECOND SESSION (`engine-05`) IS WORKING THIS REPO AND BOX.** It owns
+`engine/` and `TRAINING_RESET_BACKLOG.md`; this session owned `STATE.md`,
+`LEDGER.md` and the worktree `work/engine-gorem`. Before starting compute:
+`Get-CimInstance Win32_Process | ? CommandLine -match 'cargo|gate|flywheel|materialize'`.
+We collided once by both using the shared engine worktree — use your own
+worktree, do not rely on being careful.
 
-- **Null-control gate running** (started 17:07) — `perf/ponder-lazy-smp`
-  @ 8fd5f60 vs main @ 51a93d9. This is a REGRESSION CHECK, not an Elo claim:
-  `gate.py` runs 1 thread with pondering off, and at `threads <= 1`
-  `think_with_threads` clears the Lazy SMP state and calls `think()` — the
-  exact old call. A 0.50 here means "not measured", never "no gain".
-  Read the A/B nodes-per-move parity too; if it is not ~1.0000 the fix
-  changed a decision somewhere.
+### The one lead worth continuing
 
-- **The flywheel loop is DEAD** and cycle 8 is lost. It died at 15:29:59 as a
-  child of the chat session that launched it, 519/1000 games into the rung-1
-  gauntlet. The `ENGINE CRASH ... exit=1` line in loop.log is TEARDOWN, not an
-  engine bug — the stderr tail was never written because the writer died
-  mid-record, and exit 1 is not a Rust panic's 101. Do not hunt it.
-  **Start any future loop detached, or it dies with the session.**
+`overnight_selfplay_discounted_outcome` — 2,275,818 value-discounted REAL game
+outcomes, **2.2% extreme targets, std 0.3996**. It is the only graded training
+signal in this corpus with no model opinion in it, and **76.5% of it has never
+reached the trainer**: its positions were never written to `positions`, so the
+cache builder's INNER JOIN drops them silently. 1,746,891 keys sit in
+`cache_pending_positions`. Measured 100% recoverable.
 
-## CYCLE 8 FALSIFIED THE SEED HYPOTHESIS — read before touching training
+This is the most plausible cause of the training decline still standing, and it
+explains why value-discount looked like a dead end before.
 
-Cycle 8 trained **from the champion itself** (`net_9534c43053d1.bin`, loop.log
-line 9023) and gated against that same champion. The 5b.3 guard worked: it
-refused the deficient `pending_seed.bin`.
+    NEXT ACTION: finish training/materialize_pending_positions.py and run it.
 
-    519 games   score 0.3661   lb95 0.3246   =>  -95.4 Elo (lb95 -127.3)
+**`training/materialize_pending_positions.py` is WRITTEN, UNCOMMITTED, and HAS
+NEVER COMPLETED A RUN. Do not trust it or launch it as-is.** Known defect: the
+resume scan (`SELECT pos_key FROM positions WHERE position_data IS NOT NULL`
+over a 20 GB DB) is too slow — index it or stream it. Design is sound and the
+reasoning behind each choice is in its docstring.
 
-The pre-registered prediction was "near 0, not -61". It landed at **-95**.
-`gate_elo ~= seed - champion` is WRONG. **The training step itself takes the
-best net available and makes it ~95 Elo worse.** Keep the 5b.3 guard — it
-prevents a real pathology — but do not credit it as a fix and do not spend more
-cycles on seed selection.
+### Do NOT train on `training/runs/flywheel/cache_outcome_only`
 
-Corroboration from the same run: epoch 2 train loss ROSE 0.37355 -> 0.41380
-while the trainer logged "** new best val_loss" throughout. The metric being
-optimised improved as strength collapsed.
+Measured: **99.9% extreme targets** against the old cache's 46.0%, and 433,676
+rows against 4,020,622. Outcomes are binary, so removing `*_engine`/`*_search`
+labels removed self-distillation and the only graded target in one act. Kept as
+the record. Full numbers in backlog Phase 12.1.
 
-This promotes **5b.0** to the only remaining suspect, and `engine-05` has now
-implemented it in `d604f269`: the label denylist is inverted to a COMPOSING
-allowlist (`--allow-source-suffix=_outcome` AND the old denylist, because the
-suffix allowlist alone re-admits `oracle_selfplay_outcome`, which is 99.7% P0
-wins over 14,069 games). Sampled on 400k rows: 43.6% model opinion -> 0.0%.
-**Not yet run.** It needs a cache rebuild and a cycle to validate, and it drops
-label volume ~44% — that spend is the user's call, and neither session has
-started it.
+### Cycle 8 falsified the seed hypothesis
 
-## ENGINE: pondering, measured both ways (2026-08-22)
+Trained FROM the champion, gated against it: **519 games, 0.3661, lb95 0.3246 =
+-95.4 Elo (lb95 -127.3)**. Prediction was "near 0". `gate_elo ~= seed - champion`
+is WRONG. Keep the 5b.3 guard, do not credit it as the fix.
 
-Driving `titanium session` exactly as an arena does — plain `go`, never
-`go infinite` / `ponderhit` / `stop`:
+### Engine: main is 2223ab5, v19.8.4, 382 lib tests green
 
-    main @ 51a93d9   threads=1   ponderNodes ~250,000   ponderMs 250    exit 0
-    main @ 51a93d9   threads=4   ponderNodes        14   ponderMs   0    exit 0
-    fix  @ 8fd5f60   threads=1   ponderNodes ~212,000   helpers []      exit 0
-    fix  @ 8fd5f60   threads=4   ponderNodes ~419,000   helpers alive   exit 0
+Merged this session: multi-thread ponder fix + 3 guard tests, and
+`strength_integrity.rs` — the session REFUSES to start weakened without
+`TITANIUM_ALLOW_WEAKENED=1`. Verified live: clean env prints `info strength ok`
+then plays; `TITANIUM_HCE_ONLY=1` exits 2; `TITANIUM_PONDERING=0` still starts,
+so every gate is unaffected.
 
-Above one thread main was not slow, it was a **busy spin**: 14 chunks, 14
-nodes, 0 ms, burning the opponent's clock for nothing. **No crash and no hang
-in either build** — the failure is silent, which is why it survived. Guarded by
-three tests in `session.rs`; `helper_nodes` non-empty at 4 threads is the
-categorical witness, so the guard cannot flake on a busy box.
+Pondering, measured via plain `go` (no ponder protocol, as an arena drives it):
 
-Auto-pondering already needs no ponder protocol: after every `bestmove` the
-session applies its own move and issues `GoInfinite` itself whenever
-`TITANIUM_PONDERING != "0"`.
+    main @ 51a93d9   threads=4   ponderNodes  14   ponderMs 0   (a BUSY SPIN)
+    this @ 2223ab5   threads=4   ponderNodes ~419,000, helpers alive
 
-## Three unmerged engine branches, each needs a gate on a FREE box
+Null-control gate 3000n 0.5010 / 10ms 0.4910 — correct for a change gate.py
+structurally cannot see (1 thread, pondering off).
 
-    perf/ponder-lazy-smp    @ 8fd5f60, v19.8.4 -- null gate running now,
-                            merge on mechanism + the table above
-    perf/qsearch-no-reflood 6.7+6.2+6.3, node-parity verified -- gate.py CAN
-                            see this one (pure speed, shows in the 10 ms half)
-    perf/tm-increment       increment TM + 250 ms transport margin -- gate.py
-                            CANNOT see it: it runs fixed nodes / fixed
-                            movetime and never a game clock with increment.
-                            Needs its own clock harness or it gates as a null.
+### The bug class that explains most of today
 
-Merge order agreed with `engine-05`: ponder first (it has the measured effect),
-then it rebases the other two — all three touch `Cargo.toml` lineage from main.
+Four instances, none a logic error, all found only by comparing two sides
+nobody had compared:
 
-## OPEN, decided 2026-08-22: measure the opening book, do not guess
+    TITANIUM_BOOK_MODE      set by 9 Python call sites, read by zero Rust
+    ponderhit TIME_MS       documented ms, parser took seconds
+    go rem 180 2            increment sent positionally, silently discarded --
+                            every --increment-sec match was sudden death
+    dataset vs engine       stored records are MIRRORED and mix index spaces;
+                            mis-packing is invisible afterwards
 
-The native session leaves the book at `OpeningBookMode::Off` permanently --
-`session.rs` and `main.rs` never call `set_opening_book`. `src/wasm.rs` sets
-`Order`. **So the arena bot and the website are not the same engine**, and
-which is stronger has never been measured.
+Plus three env vars that look like strength switches and change nothing
+(`WALL_IGNORE_LOSS_CERT`, `LAZY_SEAL_MODE`, `LMR_THREAD_AGGRESSION`).
 
-Decision: change nothing until there is a number. Gate book-`Order` vs
-book-`Off` on the native session when the box is free, then set the arena
-default from the result.
+**Hard rule 1 had no enforcement at all** — `positions.position_data` is 100%
+JSON. `training/no_json_in_the_data_path.py` now refuses a JSON write; its test
+asserts against the SOURCE of both live readers so the packed-sniff cannot
+drift. Still TODO: wire it into every writer, starting `db_import.py:854`.
 
-Related and already handled: `TITANIUM_BOOK_MODE` is set by nine Python call
-sites (`training/engine_session.py:148` and friends) and read by NOTHING in
-the engine, which reads `TITANIUM_BOOK_DB`. Every one of those harnesses
-believed it had switched the book off. It is harmless only by luck, because
-the native default is already Off. The new startup audit in
-`strength_integrity.rs` now reports any unrecognised `TITANIUM_*` variable,
-so the next dead knob announces itself instead of waiting to be noticed.
+### Refuted this session — do not re-derive
+
+- *Mixed pool outcomes losing their engine anchor caused the row loss.* Real
+  mechanism, wrong by two orders of magnitude: 10,206 of 598,065 (1.7%).
+- *`TITANIUM_OPENING_TEMPERATURE`/`SEARCH_SEED` are read by no Rust, so
+  generation temperature is broken.* Read by no Rust: TRUE. Broken: FALSE —
+  `worker.py:385` documents them as provenance-only and sampling happens in
+  Python. Both sessions reached this independently.
+- *935,792 rows dropped by the resolver.* LOCALIZED to an early return in
+  `flush_position` reported as "0 failed", NOT identified. Instrument it;
+  do not guess (I did, and was wrong).
+
+### External: zquoridor
+
+`github.com/gitzambrano/zquoridor`. Played 2026-08-23: the user cannot beat
+Titanium at 1 s/move but beat zquoridor at MAX strength decisively. Their net is
+better ON PAPER (256 accumulator vs our NET_H=64, SCReLU vs clipped ReLU, QAT vs
+post-hoc i16) and it did not become strength. Worth stealing those three as
+ideas, gated like anything else — not because their README looks stronger.
+Their CAT is "Corridor Attention Table", identical coined name and role to ours.
 
 ## Merged to main (2026-08-21)
 - `286c4c4` **6.15 eval score bands** — proven now outranks guessed, enforced by
