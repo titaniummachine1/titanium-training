@@ -230,6 +230,17 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   (or single-teacher), not a pooled mean. That is the concrete form of "provenance
   must be first class".
 
+### Phase 9 — Corrections to earlier conclusions (2026-08-22)
+
+- **9.1 The "ENGINE CRASH exit=1" at 15:29:59 was TEARDOWN, not an engine bug.**
+  I recorded it as a hard crash, reasoning that exit 1 is not a Rust panic's 101
+  and that no stderr was written. A second session working the same box supplied
+  the better explanation, which accounts for BOTH facts at once: the flywheel
+  loop was a child of the shell that launched it, so the whole process tree went
+  down together and the stderr tail was never flushed. There is no phantom
+  engine crash to hunt. The gauntlet result itself (0.3661 over 519 games) is
+  unaffected -- those games completed and were written.
+
 ### Phase 8 — Pondering / infinite search (measured 2026-08-22)
 
 TWO SEPARATE MECHANISMS. Establish which one you are looking at before
