@@ -1297,11 +1297,15 @@ def main() -> int:
                     f"the champion keeps its seat")
 
             if rec["outcome"] == "none":
-                carried, fails = lad.keep_trying(cand_path, args.patience)
+                carried, fails, why = lad.keep_trying(cand_path, args.patience)
                 if carried:
                     log(f"    beat nobody -- patience {fails}/{args.patience}: "
                         f"next cycle trains ON this candidate, not from the "
                         f"champion. Nothing is discarded.")
+                elif fails == 0:
+                    # Too far below the champion to seed from. Not "stuck" --
+                    # drifted. See ladder.MAX_SEED_DEFICIT.
+                    log(f"    beat nobody -- {why}")
                 else:
                     log(f"    beat nobody {fails} cycles running -- this lineage "
                         f"is stuck; the seed resets to the champion.")

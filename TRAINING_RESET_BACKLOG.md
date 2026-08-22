@@ -169,6 +169,30 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   (`--incremental` never revisits them), so a clean test needs either a fresh
   cache or `--force --rebuild-features`, which is the ~25 min full re-read.
   NEEDS A HUMAN DECISION before running.
+- **5b.3 (HIGH, needs YOUR decision — ladder policy) — the loop seeds each
+  cycle from the net the pool just RETIRED.**
+  One timestamp, both halves:
+      04:17:53  retired from the pool: bdb27a67be31 (rating +31.3)
+                rank 1 +92.5 (champion) ... rank 4 +54.1 (weakest KEPT)
+      04:17:53  beat nobody -- patience 2/3: next cycle trains ON this candidate
+      13:03:29  train from pending_seed.bin (bdb27a67be31, patience 2/3)
+  The seed is 61.2 Elo below the champion and 22.8 below the weakest net still
+  in the pool. It was retired for being too weak, then used as the start point.
+  THIS IS THE ENTIRE -64.7: candidate gated -64.7 vs a +92.5 champion from a
+  +31.3 seed whose own deficit is -61.2. Training PRESERVED the seed's strength;
+  the seed was already down. Roughly, `gate_elo ~= seed_rating - champion_rating`.
+  Two sound mechanisms combining badly -- pool trimming says "not good enough to
+  keep", patience says "train on it, nothing is discarded".
+  OPTIONS: (1) always seed from champion (loses accumulation); (2) seed from the
+  BEST pool net (accumulates, never starts below champion); (3) patience only
+  while within X Elo of the champion, else reset. (2) or (3) keep the intent.
+  NOT CHANGED -- this is ladder policy, your call.
+  **PREDICTION MADE 2026-08-22 13:10, BEFORE THE RESULT** (cycle 8 is training
+  from that +31.3 seed right now): if `gate_elo ~= seed - champion` is right,
+  cycle 8 gates at **~-61 Elo**, inside the ~+-22 error bar. If it instead lands
+  near zero, training DOES move the net substantially, the seed is not the
+  story, and this entry is WRONG -- look elsewhere. Recorded here so the model
+  cannot be fitted to the answer afterwards.
 - **5b.1 (HIGH, cheap) — compute val_loss PER SOURCE, not pooled.**
   The validation split is drawn from the same mixed corpus as training, and that
   corpus blends teachers hundreds of Elo apart plus the engine's own opinions
