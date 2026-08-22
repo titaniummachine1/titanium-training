@@ -187,7 +187,25 @@ then beat nobody on three lower rungs. Second consecutive failure, patience 2/3.
   BEST pool net (accumulates, never starts below champion); (3) patience only
   while within X Elo of the champion, else reset. (2) or (3) keep the intent.
   NOT CHANGED -- this is ladder policy, your call.
-  **PREDICTION MADE 2026-08-22 13:10, BEFORE THE RESULT** (cycle 8 is training
+  **PREDICTION REFUTED 2026-08-22 15:30. THE SEED WAS NOT THE CAUSE.**
+  Cycle 8 was seeded from the CHAMPION (+92.5) after the fix, and its gauntlet
+  still ran at **0.366 (190W/329L at game 518, about -95 Elo)** before an engine
+  crash ended the stage. Predicted near 0.500; got 0.366. The model
+  `gate_elo ~= seed - champion` is WRONG, or at best a minor term.
+  WHAT THIS ELIMINATES, and it is worth a lot: the decline is not the seed, not
+  the ladder, and not patience. Training from the CHAMPION still produces a
+  candidate ~95 Elo worse than the champion. So the training step itself is
+  ACTIVELY HARMFUL -- it takes the best net available and makes it worse.
+  WHAT IT POINTS AT: 5b.0. If ~42% of surviving labels are model opinion,
+  including `titanium_champion_search` -- the champion's own search output --
+  then fitting them should converge TOWARD the champion, not 95 Elo below it.
+  That it goes below means the labels are worse than the champion's own play:
+  outcome-propagated certainty (right ~65% of the time, below chance in the
+  opening, see the calibration finding). The net is being taught to reproduce
+  noise that is worse than the evaluator it started from.
+  5b.3's fix (do not seed from a retired net) STAYS -- it is correct on its own
+  terms and the reasoning behind it holds. It simply was not this bug.
+  ORIGINAL PREDICTION, kept for the record: (cycle 8 is training
   from that +31.3 seed right now): if `gate_elo ~= seed - champion` is right,
   cycle 8 gates at **~-61 Elo**, inside the ~+-22 error bar. If it instead lands
   near zero, training DOES move the net substantially, the seed is not the

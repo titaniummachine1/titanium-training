@@ -23,8 +23,21 @@ if str(_TRAINING) not in sys.path:
 
 from build_feature_cache import FV_LEN, FEATURE_SCHEMA, make_fingerprint, record_to_fv
 from label_resolution import resolve_position_label_bundle
-from label_weights import game_phase_from_record
+from label_weights import game_phase_from_packed, game_phase_from_record
+from safe_db_ops import assert_not_wal_or_journal, assert_wal_not_bloated
 from titanium_training.validation.engine_identity import load_expected_stamp
+
+
+_PENDING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cache_pending_positions (
+    pos_key TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS cache_pending_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    bootstrapped INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO cache_pending_state(id, bootstrapped) VALUES (1, 0);
+"""
 
 
 def main() -> int:
@@ -50,6 +63,16 @@ def main() -> int:
                          "add one cycle's games. Targets of already-cached "
                          "positions keep the value they had; --force "
                          "--rebuild-features refreshes them corpus-wide.")
+    ap.add_argument("--allow-source-suffix",
+                    default="_outcome",
+                    help="Comma-separated SUFFIXES a label source must end with "
+                         "to be trained on. Default `_outcome`: only real game "
+                         "outcomes. This is an ALLOWLIST and it takes precedence "
+                         "over --exclude-sources, because a denylist fails OPEN "
+                         "-- the old one missed every *_search source, so ~42%% "
+                         "of labels were model opinion including the champion's "
+                         "own search. Pass an empty string to fall back to the "
+                         "denylist.")
     ap.add_argument("--exclude-sources",
                     default="oracle_mixed_outcome,oracle_selfplay_outcome,"
                             "oracle_selfplay_engine,oracle_mixed_engine,"
@@ -71,6 +94,12 @@ def main() -> int:
                          "because the corpus that produced a strength collapse is the "
                          "one you get by forgetting to pass it.")
     args = ap.parse_args()
+
+    # ── Guard: never operate on a DB with a bloated WAL. ─────────────────────
+    # A WAL > 2 GB means a previous operation didn't commit properly. Operating
+    # now risks the same corruption that destroyed labels_turso.db on 2026-08-20
+    # (16.5 GB WAL deleted mid-connection → 55 GB DB corrupted).
+    assert_wal_not_bloated(args.labels_db)
 
     # ── STOP. A full rebuild is almost never what you want. ──────────────────
     #
@@ -199,6 +228,7 @@ def main() -> int:
 
     # Incremental: keep what is already cached and append only new positions.
     prior_keys: set[str] = set()
+    prior_row_by_key: dict[str, int] = {}
     prior_rows = 0
     append_mode = False
     if args.incremental and not args.force:
@@ -208,22 +238,38 @@ def main() -> int:
             try:
                 existing = np.load(rpk, allow_pickle=True)
                 prior_keys = {str(k) for k in existing}
+                prior_row_by_key = {str(k): i for i, k in enumerate(existing)}
                 prior_rows = len(existing)
-                # positions.bin must agree with the key list, or the row indices
-                # the trainer uses would point at the wrong vectors.
-                if pos_bin.stat().st_size == prior_rows * FV_LEN * 4:
-                    append_mode = True
-                    print(f"  incremental: {prior_rows:,} positions already cached",
-                          flush=True)
-                else:
-                    print("  incremental REFUSED: positions.bin does not match "
-                          "row_position_keys.npy; doing a full rebuild", flush=True)
-                    prior_keys, prior_rows = set(), 0
             except Exception as exc:
-                print(f"  incremental unavailable ({exc}); full rebuild", flush=True)
-                prior_keys, prior_rows = set(), 0
+                raise RuntimeError(
+                    "incremental cache metadata is unreadable; refusing to rebuild or append"
+                ) from exc
+            expected_bytes = prior_rows * FV_LEN * 4
+            actual_bytes = pos_bin.stat().st_size
+            if actual_bytes != expected_bytes:
+                raise RuntimeError(
+                    "incremental cache is inconsistent; refusing to rebuild or train: "
+                    f"positions.bin={actual_bytes:,} bytes, expected={expected_bytes:,} "
+                    f"for {prior_rows:,} row_position_keys"
+                )
+            append_mode = True
+            print(f"  incremental: {prior_rows:,} positions already cached", flush=True)
 
     con = sqlite3.connect(str(args.labels_db))
+    con.executescript(_PENDING_SCHEMA)
+    bootstrapped = bool(con.execute(
+        "SELECT bootstrapped FROM cache_pending_state WHERE id=1"
+    ).fetchone()[0])
+    pending_only = append_mode and bootstrapped
+    if pending_only:
+        pending_count = con.execute(
+            "SELECT COUNT(*) FROM cache_pending_positions"
+        ).fetchone()[0]
+        if pending_count == 0:
+            con.close()
+            print("  incremental: no pending positions", flush=True)
+            return 0
+
     # Sources excluded by default, each for a measured reason:
     #   oracle_mixed_outcome / oracle_selfplay_* -- the oracle_selfplay games are
     #     99.7% P0 wins across 14,069 games. Quoridor's first-player edge is a few
@@ -237,23 +283,67 @@ def main() -> int:
     #     Titanium's own search is worth far more, so these labels drag the net
     #     toward a weaker signal (model drift). It also adds exactly 1 position
     #     not already covered by another source.
+    # ALLOWLIST, not a denylist.
+    #
+    # `--exclude-sources` was a hand-maintained denylist whose own help text
+    # said it "excludes every source that is NOT a game outcome". It listed
+    # every `*_engine` source that existed when it was written, and missed every
+    # `*_search` source -- including `titanium_champion_search`, the CHAMPION'S
+    # OWN SEARCH OUTPUT, 987,136 rows imported 2026-08-21. Measured on a 400k
+    # sample: ~42% of surviving labels were model opinion.
+    #
+    # A denylist fails OPEN. Every new source name is admitted by default, and
+    # nobody notices until a net trained on it loses. Measured 2026-08-22:
+    # training from the CHAMPION still produced a candidate ~95 Elo worse
+    # (gauntlet 0.3661 over 519 games), i.e. the training step was actively
+    # harmful -- and this filter is the reason the objective was contaminated.
+    #
+    # The allowlist below fails CLOSED: a source is used only if it names an
+    # OUTCOME, which is what the documented intent always was.
+    allow_suffix = tuple(x.strip() for x in (args.allow_source_suffix or "").split(",") if x.strip())
     excluded = [x.strip() for x in (args.exclude_sources or "").split(",") if x.strip()]
     where = ""
     params: list = []
-    if excluded:
+    if allow_suffix:
+        # The two filters COMPOSE. The denylist was not all wrong -- it had two
+        # jobs and only failed at one. It excluded model opinion (badly, missing
+        # every *_search) AND it excluded degenerate OUTCOME sources for
+        # measured reasons: `oracle_selfplay` is 99.7% P0 wins over 14,069
+        # games. A suffix allowlist alone re-admits those, silently trading a
+        # self-distillation bias for a first-player one.
+        clauses = " OR ".join("l.source LIKE ?" for _ in allow_suffix)
+        where = f"WHERE ({clauses})"
+        params = [f"%{suf}" for suf in allow_suffix]
+        if excluded:
+            where += " AND l.source NOT IN (%s)" % ",".join("?" * len(excluded))
+            params = params + excluded
+    elif excluded:
         where = "WHERE l.source NOT IN (%s)" % ",".join("?" * len(excluded))
         params = excluded
-    cur = con.execute(
-        f"""
-        SELECT l.pos_key, l.source, l.value_stm, l.n_samples, p.position_data, p.feature_vec
-        FROM labels l
-        JOIN positions p ON p.pos_key = l.pos_key
-        {where}
-        ORDER BY l.pos_key, l.source
-        """,
-        params,
-    )
-    if excluded:
+    if pending_only:
+        query = f"""
+            SELECT l.pos_key, l.source, l.value_stm, l.n_samples,
+                   p.position_data, p.feature_vec
+            FROM cache_pending_positions q
+            JOIN labels l ON l.pos_key = q.pos_key
+            JOIN positions p ON p.pos_key = l.pos_key
+            {where}
+            ORDER BY l.pos_key, l.source
+        """
+    else:
+        query = f"""
+            SELECT l.pos_key, l.source, l.value_stm, l.n_samples,
+                   p.position_data, p.feature_vec
+            FROM labels l
+            JOIN positions p ON p.pos_key = l.pos_key
+            {where}
+            ORDER BY l.pos_key, l.source
+        """
+    cur = con.execute(query, params)
+    if allow_suffix:
+        print(f"  ALLOWLIST -- label sources must end with: {', '.join(allow_suffix)}",
+              flush=True)
+    elif excluded:
         print(f"  excluded label sources: {', '.join(excluded)}", flush=True)
 
     # Stream. The ORDER BY guarantees all labels for a pos_key are adjacent, so a
@@ -289,38 +379,82 @@ def main() -> int:
 
     stored = [0]
 
+    pending_drain: list[str] = []
+
     def flush_backfill():
-        """Persist pending vectors. Loud on failure: a silent miss here means
-        every future cycle recomputes the whole corpus again."""
-        if not backfill:
+        """Persist pending vectors AND drain the pending queue in the same
+        transaction. Loud on failure: a silent miss here means every future
+        cycle recomputes the whole corpus again.
+
+        The pending queue drain is here (not as a second pass) because the
+        old design deleted 2.96M rows in batches of 5000 AFTER featurization
+        finished — a 10+ minute second pass that bloated the WAL to 16 GB.
+        Draining during featurization means the queue empties as the cache
+        fills, and a crash leaves only un-processed positions in the queue.
+        """
+        if not backfill and not pending_drain:
             return
         try:
-            con.executemany(
-                "UPDATE positions SET feature_vec=? WHERE pos_key=?", backfill)
+            if backfill:
+                con.executemany(
+                    "UPDATE positions SET feature_vec=? WHERE pos_key=?",
+                    backfill)
+                stored[0] += len(backfill)
+            if pending_drain:
+                con.executemany(
+                    "DELETE FROM cache_pending_positions WHERE pos_key=?",
+                    [(k,) for k in pending_drain])
             con.commit()
-            stored[0] += len(backfill)
         except Exception as exc:
-            print(f"    WARNING: storing vectors failed ({exc}); next cycle "
-                  f"will recompute them", flush=True)
+            print(f"    WARNING: batch commit failed ({exc}); next cycle "
+                  f"will recompute affected positions", flush=True)
         backfill.clear()
+        pending_drain.clear()
+
+    updated_existing = [0]
+    target_mmap = (
+        np.memmap(pos_path, dtype=np.float32, mode="r+", shape=(prior_rows, FV_LEN))
+        if pending_only else None
+    )
 
     def flush_position():
         nonlocal n_total, failed, seen_positions
         if cur_key is None:
             return
         seen_positions += 1
-        if append_mode and str(cur_key) in prior_keys:
-            return          # already in positions.bin at a fixed row index
+        key = str(cur_key)
+        existing_row = prior_row_by_key.get(key) if append_mode else None
         raw = cur_data
-        try:
-            rec = json.loads(bytes(raw).decode("utf-8") if isinstance(raw, bytes) else raw)
-            phase = game_phase_from_record(rec)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return
+        packed = (
+            bytes(raw)
+            if (
+                isinstance(raw, (bytes, bytearray, memoryview))
+                and len(raw) == 24
+                and raw[0] == 1
+            )
+            else None
+        )
+        rec = None
+        if packed is not None:
+            phase = game_phase_from_packed(packed)
+        else:
+            try:
+                rec = json.loads(bytes(raw).decode("utf-8") if isinstance(raw, bytes) else raw)
+                phase = game_phase_from_record(rec)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return
         bundle = resolve_position_label_bundle(cur_labels, game_phase=phase)
         if bundle is None:
             return
         target = (float(bundle.target) + 1.0) / 2.0
+        if existing_row is not None:
+            if not pending_only or target_mmap is None:
+                return
+            target_mmap[existing_row, 0] = target
+            obs[existing_row] = int(bundle.position_occurrence_count or 1)
+            pending_drain.append(key)
+            updated_existing[0] += 1
+            return
         # Reuse the vector stored on the position row when it is there. It is a
         # pure function of the record, so recomputing it every cycle was ~11
         # minutes per cycle of identical work. Only fv[0] (the target) differs
@@ -334,7 +468,7 @@ def main() -> int:
                 reused[0] += 1
             else:
                 stale_fv[0] += 1
-        if fv is None:
+        if fv is None and packed is None:
             fv = record_to_fv(rec, target)
             if fv is not None:
                 computed[0] += 1
@@ -357,6 +491,8 @@ def main() -> int:
         keys.append(str(cur_key))
         obs.append(int(bundle.position_occurrence_count or 1))
         n_total += 1
+        if pending_only:
+            pending_drain.append(str(cur_key))
         if n_total % 100_000 == 0:
             print(f"    featurized {n_total:,} positions "
                   f"({seen_positions:,} seen, {failed:,} failed)", flush=True)
@@ -374,12 +510,30 @@ def main() -> int:
         cur_n += int(n_samples or 1)
     flush_position()
     fout.close()
-    # Persist the tail of the backfill BEFORE closing the connection. Closing
-    # first made the final flush raise "Cannot operate on a closed database",
-    # so every vector computed after the last 5,000-row batch was thrown away.
+    if target_mmap is not None:
+        target_mmap.flush()
+        del target_mmap
+    # Persist the tail of the backfill AND drain the last pending batch
+    # BEFORE closing the connection. Closing first made the final flush
+    # raise "Cannot operate on a closed database", so every vector computed
+    # after the last 5,000-row batch was thrown away.
     flush_backfill()
+    # The pending queue was drained DURING featurization (in flush_backfill),
+    # not as a second pass. The old second-pass deletion of 2.96M rows in
+    # batches of 5000 bloated the WAL to 16 GB and took 10+ minutes.
+    # That design is gone. There is no second pass.
+    if not bootstrapped:
+        con.execute(
+            "UPDATE cache_pending_state SET bootstrapped=1 WHERE id=1"
+        )
+    con.commit()
     con.close()
+    if updated_existing[0]:
+        np.save(cache_dir / "observation_counts.npy", np.array(obs, dtype=np.int32))
 
+    if append_mode and n_total == prior_rows:
+        print("  incremental: pending positions were already cached", flush=True)
+        return 0
     if n_total == 0:
         raise RuntimeError("no positions featurized")
     print(f"  featurized {n_total:,} positions ({failed:,} failed)", flush=True)
