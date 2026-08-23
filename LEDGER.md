@@ -5,6 +5,49 @@ commit hash.** A number without those is a rumour.
 
 ---
 
+## 2026-08-23 — graded targets do NOT fix training: -61.4 Elo, NEGATIVE
+
+| field | value |
+|---|---|
+| A | candidate `6686cc3ebba1` — 2 epochs from the seed on the repaired corpus |
+| B | seed/baseline `acbcf9d6c5de` = `training/runs/flywheel/champion.bin` |
+| engine | `engine_netbranch.exe` — **IDENTICAL on both sides**, so this isolates the NET |
+| games | 1000, seed 20260823, 6 workers, no early elimination, `resumed_games` 0 |
+| budget | **fixed 10,000 nodes/move**, proven present in status.json; 0 errors |
+| result | **412 W – 587 L – 1 D** |
+| score | **0.4125** |
+| Wilson lb95 | **0.3824** |
+| approx Elo | **-61.4** (lb95 -83.3) |
+| code | `da8accc2` corpus/cache, `345b9f14` trainer, gate `e7e1d734` |
+
+**The hypothesis this was built to test is refuted.** Phase 12's theory was that
+training fails because the target distribution is degenerate (89.5%, later
+remeasured 46.0%, hard 0/1). The distribution was repaired end to end this
+session:
+
+    cache targets   46.0% extreme, std 0.4473   ->   27.3% extreme, std 0.4195
+    graded middle   ~54%                        ->   72.7%
+    resolve rate on the graded source   0%      ->   99.9%
+
+and the candidate is still 61 Elo WORSE than its own seed. Cycle 8 measured
+-95.4 Elo on the old corpus, so the repair bought ~34 Elo of the gap and did not
+change the sign.
+
+**val_loss fell monotonically 0.48416 -> 0.46937 across the same run.** That is
+`training-improves-eval-but-weakens-play` reproduced on a corpus whose targets
+were fixed — so the objective, not the target distribution, is what disagrees
+with strength.
+
+Training was real, not a stalled stage: 2,031 s of ~2,520 s wall inside the
+optimizer (81%), 3,894,902 train rows, 15,215 steps/epoch, QAT on, NET_H=64.
+
+Caveat recorded, not swept: the seed `acbcf9d6c5de` is the ladder's **#2** net,
+not #1 (`9534c43053d1`, +92.5). `champion.bin` never followed the rating. This
+gate is still valid — A and B differ only by the training step — but "champion"
+in earlier cycle logs may not mean what it says.
+
+---
+
 ## 2026-08-18 — v19.7.3 vs published v19.4.8: +136 Elo, PUSHED
 
 | field | value |
