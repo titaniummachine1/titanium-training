@@ -97,6 +97,43 @@ mismatch. No JSON is written; `position_data` stays NULL for new rows.
 must close or it raises. That is the uncounted 935,792 — it will name itself on
 the next cache build rather than being guessed at.
 
+### 12.2 WAS BLOCKED TWICE — materialization was necessary, NOT sufficient
+
+With all 1,746,891 positions present, the cache build still dropped
+**1,704,655 of them (97.6%)** at `no_label_bundle`. That was visible ONLY
+because the drop counters went in hours earlier; the old build would have said
+`"failed_rows": 0`.
+
+`resolve_pool_selfplay_target` reads any `|value| < 0.999` as "the games
+disagreed about who won" and demands a confident engine anchor to pick a side.
+For `overnight_selfplay_discounted_outcome` the fraction is `gamma^plies`
+applied to a SINGLE real result — nothing is ambiguous, so there is nothing for
+an anchor to resolve. Under the `_outcome` allowlist there are no soft rows, so
+the anchor is always None and every row was discarded.
+
+**The line that caused it was sitting UNCOMMITTED in the working tree** from an
+earlier session: `overnight_selfplay_discounted_outcome` added to
+`_POOL_SELFPLAY_SOURCES` beside its rank entry. Never committed, never
+measured, and it silently disabled the only graded opinion-free signal we have.
+
+**This supersedes 12.6's "refuted".** 12.6 measured the mixed-pool anchor
+mechanism at 1.7% (10,206 of 598,065) on `pool_*_outcome` rows and called it
+negligible. On the discounted source it is ~100%, because every value there is
+fractional by design. Right mechanism, wrong population. Do not cite 12.6 to
+dismiss anchor loss again without checking which source it was measured on.
+
+MEASURED after the fix (`7e4e2d09`), 59,996 real pending positions:
+
+    resolve rate   0%  ->  99.9%
+    mean 0.5071 (12.2 predicted 0.5071)   std 0.4003 (predicted 0.3996)
+    extreme 2.5% (predicted 2.2%)
+    48.4% in (0.001,0.25)   47.7% in (0.75,0.999)
+
+9 tests in `training/tests/test_value_discounted_outcomes.py` pin both halves:
+the discounted source survives with no anchor, and genuine mixed-winner
+rejection is unweakened. Any NEW value-discounted source must be added to
+`_VALUE_DISCOUNTED_OUTCOME_SOURCES` or it is silently discarded the same way.
+
 ### 12.1 REFRAMED — the `_outcome` allowlist was STARVED, not wrong
 
 `build_cache_from_labels_db.py --allow-source-suffix` defaults to `_outcome`,
