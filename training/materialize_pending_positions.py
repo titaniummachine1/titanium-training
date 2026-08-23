@@ -269,6 +269,19 @@ def main() -> int:
                     order.append(key)
             rows = []
             if packed_items:
+                # MEASURED, because the obvious design is slower here.
+                #
+                # `run_eval_packed_batch` fans out over Rayon internally, so
+                # "one engine with 8 rayon threads, one big batch" looks
+                # correct. On this box it is not:
+                #
+                #     8 processes x 1 rayon thread, 3000/chunk  ->  166/s
+                #     1 process  x 8 rayon threads, 24000 batch ->  120/s
+                #
+                # The engine reads a whole batch, computes ALL of it, then
+                # prints. With one process, python idles through the compute and
+                # the engine idles through the JSON parse. With eight, those
+                # overlap. Do not "fix" this back without re-measuring.
                 CH = 3000
                 chunks = [(str(args.engine), packed_items[i:i + CH])
                           for i in range(0, len(packed_items), CH)]
