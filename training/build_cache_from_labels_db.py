@@ -324,7 +324,18 @@ def main() -> int:
     if pending_only:
         query = f"""
             SELECT l.pos_key, l.source, l.value_stm, l.n_samples,
-                   p.position_data, p.feature_vec,
+                   -- Do NOT drag position_data through the sort. It is a
+                   -- ~6 KB JSON blob per row, and for any row that already has
+                   -- a stored feature_vec AND typed state columns it is pure
+                   -- ballast: the vector is reused verbatim and the phase comes
+                   -- from p0_walls/p1_walls. At 1.75M pending rows that is
+                   -- ~10 GB of needless read + ORDER BY sort traffic, which is
+                   -- most of what an "incremental" build was spending its time
+                   -- on. The blob is still fetched for rows that genuinely
+                   -- need featurizing.
+                   CASE WHEN p.feature_vec IS NOT NULL AND p.p0_walls IS NOT NULL
+                        THEN NULL ELSE p.position_data END AS position_data,
+                   p.feature_vec,
                    p.p0_walls, p.p1_walls
             FROM cache_pending_positions q
             JOIN labels l ON l.pos_key = q.pos_key
@@ -335,7 +346,18 @@ def main() -> int:
     else:
         query = f"""
             SELECT l.pos_key, l.source, l.value_stm, l.n_samples,
-                   p.position_data, p.feature_vec,
+                   -- Do NOT drag position_data through the sort. It is a
+                   -- ~6 KB JSON blob per row, and for any row that already has
+                   -- a stored feature_vec AND typed state columns it is pure
+                   -- ballast: the vector is reused verbatim and the phase comes
+                   -- from p0_walls/p1_walls. At 1.75M pending rows that is
+                   -- ~10 GB of needless read + ORDER BY sort traffic, which is
+                   -- most of what an "incremental" build was spending its time
+                   -- on. The blob is still fetched for rows that genuinely
+                   -- need featurizing.
+                   CASE WHEN p.feature_vec IS NOT NULL AND p.p0_walls IS NOT NULL
+                        THEN NULL ELSE p.position_data END AS position_data,
+                   p.feature_vec,
                    p.p0_walls, p.p1_walls
             FROM labels l
             JOIN positions p ON p.pos_key = l.pos_key
@@ -597,8 +619,9 @@ def main() -> int:
     # grows, positions are being stored without their feature_vec and every
     # cycle is paying the full recompute again -- the exact waste this column
     # exists to remove.
+    _touched = reused[0] + computed[0]
     print(f"    reused {reused[0]:,} stored vectors, computed {computed[0]:,} fresh"
-          f"  ({reused[0] / max(n_total, 1):.1%} reused)", flush=True)
+          f"  ({reused[0] / max(_touched, 1):.1%} of vectors needed)", flush=True)
     if computed[0]:
         print(f"    stored {stored[0]:,} of {computed[0]:,} computed vectors "
               f"for reuse next cycle", flush=True)
