@@ -33,6 +33,9 @@ _SOURCE_RANK: tuple[tuple[str, int], ...] = (
     # check in source_rank() above, not this table -- kept out to avoid two
     # sources of truth for the same rank.
     ("claustro_selfplay_outcome", 38),
+    # Discounted Claustrophobia-style outcomes outrank the legacy raw
+    # overnight outcome source while preserving the raw rows for auditability.
+    ("overnight_selfplay_discounted_outcome", 69),
     ("overnight_selfplay_outcome", 70),
     ("pool_selfplay_engine", 85),
     ("pool_selfplay_outcome", 90),
@@ -51,11 +54,38 @@ _POOL_SELFPLAY_SOURCES: frozenset[str] = frozenset(
     {
         "pool_selfplay_outcome",
         "pool_generation_selfplay_outcome",
+        "overnight_selfplay_discounted_outcome",
         "overnight_selfplay_outcome",
         "oracle_selfplay_outcome",
         "selfplay_train_outcome",
         "selfplay_verify_outcome",
         "pool_generation_outcome",
+    }
+)
+
+# Outcomes whose value is fractional BY CONSTRUCTION, not because winners
+# disagreed. `resolve_pool_selfplay_target` reads any |value| < 0.999 as "mixed
+# winners" and demands a confident engine anchor to pick a side; with no anchor
+# it returns None and the row is discarded.
+#
+# That reading is right for a pool outcome (a running mean over games that
+# disagreed) and WRONG for a value-discounted one, where the fraction is
+# gamma^plies applied to a single real result. Nothing is ambiguous, so there is
+# nothing for an anchor to resolve -- the discounted value IS the target.
+#
+# Measured 2026-08-23: with the `_outcome` allowlist there are no soft rows, so
+# the anchor is always None and 1,704,655 of 1,746,891 positions (97.6%) were
+# dropped at `no_label_bundle` -- the entire graded, opinion-free signal this
+# corpus has. Phase 12.6 called this mechanism refuted at 1.7%, but measured it
+# on `pool_*_outcome` rows; on the discounted source it is ~100%, because every
+# value there is fractional by design.
+#
+# These stay in _POOL_SELFPLAY_SOURCES: they ARE self-play outcomes, and
+# `is_pool_engine_source` is derived from that set. Only the mixed-winner
+# reading is overridden.
+_VALUE_DISCOUNTED_OUTCOME_SOURCES: frozenset[str] = frozenset(
+    {
+        "overnight_selfplay_discounted_outcome",
     }
 )
 
@@ -219,6 +249,11 @@ def trainable_label_exists_sql(*, label_alias: str = "l") -> str:
 
 def is_pool_selfplay_source(source: str) -> bool:
     return source in _POOL_SELFPLAY_SOURCES
+
+
+def is_value_discounted_source(source: str) -> bool:
+    """True when a fractional value means a DISCOUNT, not disagreeing winners."""
+    return source in _VALUE_DISCOUNTED_OUTCOME_SOURCES
 
 
 def is_pool_engine_source(source: str) -> bool:
@@ -392,7 +427,7 @@ def resolve_position_label_bundle(
         where both blend sides are comparably trustworthy (its own deep
         search + its own real game result)."""
         for src, val, _n in outcomes:
-            if not is_pool_selfplay_source(src):
+            if is_value_discounted_source(src) or not is_pool_selfplay_source(src):
                 return _clamp_stm(val)
         return None
 
@@ -432,7 +467,10 @@ def resolve_position_label_bundle(
             break
     else:
         for source, value, n in outcomes:
-            if not is_pool_selfplay_source(source):
+            if is_value_discounted_source(source) or not is_pool_selfplay_source(source):
+                # A discounted outcome carries its own graded target. Routing it
+                # through the pool path asks an anchor to disambiguate a value
+                # that was never ambiguous, and discards it when none exists.
                 target = _clamp_stm(value)
                 tier = _tier_for_source(source)
                 source_n_samples = n
