@@ -54,6 +54,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from build_feature_cache import FV_LEN, record_to_fv  # noqa: E402
+from import_arena_games import eval_packed_batch  # noqa: E402
 from position_state_columns import (  # noqa: E402
     STATE_COLUMNS, ensure_columns, state_from_record,
 )
@@ -91,6 +92,47 @@ def featurize_one(payload: bytes):
     return cols, arr.tobytes()
 
 
+def featurize_packed(chunk):
+    """Worker: [(key, 24-byte packed)] -> [(key, columns, fv bytes)].
+
+    A packed record carries the BOARD but none of the engine-computed feature
+    fields (`d0_field`, `route_p0_field`, the CAT planes, ...), so unlike a JSON
+    record it cannot be featurized in Python at all. Phase 12.3 recorded this as
+    a constraint and it silently ate an entire materialization run: `featurize_one`
+    only parses JSON, so all 699,985 Claustrophobia arena positions came back
+    "unusable" in ten seconds -- too fast to have tried, which is what gave it
+    away.
+
+    The engine is the only thing that can produce those fields, so it produces
+    them: `eval-packed-batch` in, one JSON record per line out. That JSON is
+    read and immediately discarded into columns and a float32 blob -- the
+    boundary read hard rule 1 permits, never a stored one.
+    """
+    engine, items = chunk
+    if not items:
+        return []
+    payload = [(i, packed) for i, (_k, packed) in enumerate(items)]
+    try:
+        records = eval_packed_batch(payload, Path(engine))
+    except Exception:
+        return []
+    out = []
+    for (key, _packed), rec in zip(items, records):
+        try:
+            cols = state_from_record(rec)
+        except (KeyError, ValueError, TypeError):
+            continue
+        fv = record_to_fv(rec, 0.0)
+        if fv is None:
+            continue
+        arr = np.asarray(fv, dtype=np.float32).copy()
+        if arr.size != FV_LEN:
+            continue
+        arr[0] = 0.0
+        out.append((key, cols, arr.tobytes()))
+    return out
+
+
 def prove_convention(log) -> bool:
     """Run the two-path column proof before writing anything.
 
@@ -113,6 +155,13 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--dry-run", action="store_true",
                     help="resolve and featurize but write nothing")
+    ap.add_argument("--engine", type=Path,
+                    default=Path(os.environ.get(
+                        "TITANIUM_ENGINE_BIN",
+                        REPO / "engines" / "pinned" / "titanium-v19.8.7.exe")),
+                    help="engine used to featurize PACKED records, which carry "
+                         "the board but none of the engine-computed feature "
+                         "fields and so cannot be featurized in Python at all")
     args = ap.parse_args()
 
     if os.environ.get("TRAINING_PREP_ONLY", "1") != "0":
@@ -188,7 +237,15 @@ def main() -> int:
             recs = dict(games.execute(
                 f"SELECT pos_key, position_data FROM positions "
                 f"WHERE pos_key IN ({qs})", keys))
+            # Two kinds of stored record, and they need different paths.
+            # A JSON record carries the engine-computed feature fields and can
+            # be featurized in Python. A 24-byte PACKED record carries only the
+            # board, so ONLY the engine can produce its features -- Phase 12.3
+            # recorded this and it still cost a whole run: featurize_one parses
+            # JSON only, so 699,985 packed Claustrophobia arena positions came
+            # back "unusable" in ten seconds, far too fast to have tried.
             payloads, order = [], []
+            packed_items: list[tuple[str, bytes]] = []
             for key in keys:
                 raw = recs.get(key)
                 if raw is None:
@@ -196,9 +253,25 @@ def main() -> int:
                     continue
                 blob = (bytes(raw) if isinstance(raw, (bytes, bytearray, memoryview))
                         else str(raw).encode("utf-8"))
-                payloads.append(blob)
-                order.append(key)
+                if len(blob) == 24 and blob[0] == 1:
+                    packed_items.append((key, blob))
+                else:
+                    payloads.append(blob)
+                    order.append(key)
             rows = []
+            if packed_items:
+                CH = 250
+                chunks = [(str(args.engine), packed_items[i:i + CH])
+                          for i in range(0, len(packed_items), CH)]
+                produced = 0
+                for got in pool.map(featurize_packed, chunks):
+                    produced += len(got)
+                    for key, cols, fv in got:
+                        rows.append((key, cols[TURN_IDX], fv, *cols))
+                # Anything the engine did not return a usable record for is
+                # counted, not lost. Silence here is what let a whole run report
+                # "unusable 699,985" without anyone knowing which path failed.
+                unusable += len(packed_items) - produced
             for key, out in zip(order, pool.map(featurize_one, payloads, 64)):
                 if out is None:
                     unusable += 1
