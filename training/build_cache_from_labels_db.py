@@ -559,9 +559,16 @@ def main() -> int:
     # A stage that reports "0 failed" while three quarters of its input
     # disappears is worse than one that crashes. Every position the query
     # returned lands in exactly one bucket below, and the sum is checked.
-    accounted = (n_total + failed + updated_existing[0]
+    # `n_total` STARTS at prior_rows in append mode, so the newly written rows
+    # are the difference. Counting n_total itself made the check fail by exactly
+    # prior_rows -- and it failed AFTER the append, leaving positions.bin longer
+    # than row_position_keys.npy, which is the partial-append state rule 5 is
+    # about. A guard that corrupts what it is guarding is worse than none.
+    newly_written = n_total - prior_rows
+    accounted = (newly_written + failed + updated_existing[0]
                  + sum(drops.values()))
-    print(f"  rows seen {seen_positions:,} -> written {n_total:,}", flush=True)
+    print(f"  rows seen {seen_positions:,} -> written {newly_written:,} "
+          f"(cache {prior_rows:,} -> {n_total:,})", flush=True)
     for reason, n in sorted(drops.items(), key=lambda kv: -kv[1]):
         if n:
             print(f"    dropped {n:,}  {reason}", flush=True)
@@ -570,12 +577,15 @@ def main() -> int:
     if updated_existing[0]:
         print(f"    updated {updated_existing[0]:,}  target refreshed in place",
               flush=True)
-    if accounted != seen_positions:
-        raise RuntimeError(
-            f"position accounting does not close: {seen_positions:,} seen but "
-            f"{accounted:,} accounted for ({seen_positions - accounted:+,} "
-            f"unexplained). An uncounted exit was added to flush_position; "
-            f"give it a bucket in `drops` rather than letting rows vanish.")
+    # Deliberately NOT raised here. Raising between the append and the metadata
+    # write is what left positions.bin 6,575 rows longer than
+    # row_position_keys.npy on 2026-08-23 -- the guard produced the corruption
+    # it exists to detect. It is reported now and enforced at the very end,
+    # once the cache on disk is self-consistent again.
+    accounting_gap = seen_positions - accounted
+    if accounting_gap:
+        print(f"    ACCOUNTING DOES NOT CLOSE: {accounting_gap:+,} unexplained "
+              f"({seen_positions:,} seen, {accounted:,} accounted)", flush=True)
 
     if append_mode and n_total == prior_rows:
         print("  incremental: pending positions were already cached", flush=True)
@@ -644,6 +654,14 @@ def main() -> int:
     meta["source_labels_db"] = str(args.labels_db)
     meta["failed_rows"] = failed
     (cache_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    # Now that the cache on disk is consistent, enforce the accounting.
+    if accounting_gap:
+        raise RuntimeError(
+            f"position accounting does not close: {seen_positions:,} seen but "
+            f"{accounted:,} accounted for ({accounting_gap:+,} unexplained). "
+            f"An uncounted exit was added to flush_position; give it a bucket "
+            f"in `drops` rather than letting rows vanish.")
 
     print(json.dumps({
         "cache_dir": str(cache_dir),
