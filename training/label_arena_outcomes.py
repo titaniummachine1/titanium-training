@@ -89,9 +89,15 @@ def main() -> int:
 
     games = sqlite3.connect(f"file:{GAMES_DB}?mode=ro", uri=True)
     games.execute("PRAGMA query_only = 1")
-    labels = sqlite3.connect(LABELS_DB)
+    labels = sqlite3.connect(LABELS_DB, timeout=120.0)
     labels.execute("PRAGMA journal_mode = WAL")
     labels.execute("PRAGMA synchronous = NORMAL")
+    # Wait for a busy writer rather than failing instantly. Both libsql and
+    # sqlite3 serialize writers on a local file (measured: BEGIN CONCURRENT is
+    # a syntax error on this build, wal2 falls back to wal, second writer blocks
+    # at ~5.8s either way), so contention is expected when another stage is
+    # writing -- it is not a reason to serialize the whole pipeline.
+    labels.execute("PRAGMA busy_timeout = 120000")
 
     before = labels.execute(
         "SELECT COUNT(*) FROM labels WHERE source = ?", (LABEL_SOURCE,)).fetchone()[0]
@@ -168,17 +174,35 @@ def main() -> int:
     # UPSERT: this reruns over rows an earlier first-wins pass already wrote, so
     # it must overwrite them, not skip them.
     items = [(k, LABEL_SOURCE, tot / n, n) for k, (tot, n) in acc.items()]
+    deferred = 0
     if not args.dry_run:
         for i in range(0, len(items), BATCH):
-            labels.executemany(
-                "INSERT INTO labels(pos_key, source, value_stm, n_samples) "
-                "VALUES (?,?,?,?) "
-                "ON CONFLICT(pos_key, source) DO UPDATE SET "
-                "value_stm=excluded.value_stm, n_samples=excluded.n_samples",
-                items[i:i + BATCH])
-            labels.commit()
-            log(f"  wrote {min(i+BATCH, len(items)):,}/{len(items):,}")
-    written = len(items)
+            chunk = items[i:i + BATCH]
+            try:
+                labels.executemany(
+                    "INSERT INTO labels(pos_key, source, value_stm, n_samples) "
+                    "VALUES (?,?,?,?) "
+                    "ON CONFLICT(pos_key, source) DO UPDATE SET "
+                    "value_stm=excluded.value_stm, n_samples=excluded.n_samples",
+                    chunk)
+                labels.commit()
+                written += len(chunk)
+            except sqlite3.OperationalError as exc:
+                # SKIP, do not serialize and do not fail. This whole job is
+                # idempotent and deterministic: the value for a position is a
+                # pure function of the games it appears in, so a batch another
+                # writer locked us out of is simply re-computed identically on
+                # the next run. Waiting for exclusive access to a 30 GB database
+                # costs far more than redoing a batch.
+                labels.rollback()
+                deferred += len(chunk)
+                log(f"  DEFERRED {len(chunk):,} rows (db busy: {exc}); re-run to "
+                    f"apply -- the values are deterministic, nothing is lost")
+            if (i // BATCH) % 4 == 0:
+                log(f"  wrote {written:,}/{len(items):,}"
+                    + (f"  deferred {deferred:,}" if deferred else ""))
+    else:
+        written = len(items)
 
     after = labels.execute(
         "SELECT COUNT(*) FROM labels WHERE source = ?", (LABEL_SOURCE,)).fetchone()[0]
@@ -204,6 +228,8 @@ def main() -> int:
         "SELECT COUNT(*) FROM labels WHERE source = ? AND n_samples > 1",
         (LABEL_SOURCE,)).fetchone()[0]
     log(f"  positions with averaged repeats (n_samples>1): {multi:,}")
+    if deferred:
+        log(f"  {deferred:,} rows deferred to a later run (db was busy)")
     if written == 0:
         print("FAILED: wrote no labels", file=sys.stderr)
         return 1
