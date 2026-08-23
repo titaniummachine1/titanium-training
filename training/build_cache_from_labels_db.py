@@ -98,7 +98,18 @@ def main() -> int:
                             # which is an accident that happens to be right and
                             # is therefore worse than a decision.
                             "overnight_selfplay_discounted_engine,"
-                            "selfplay_teacher_eval",
+                            "selfplay_teacher_eval,"
+                            # Our own SEARCH output. Excluded BY NAME, not by
+                            # accident, because it was measured: blending it at
+                            # lam=0.25 gated -220.9 Elo against -61.4 without it
+                            # (2026-08-23, 1000 games), and barrier-race had
+                            # already found OUTCOME beating SEARCH25/SEARCH50.
+                            # Naming them here is what lets the silent-drop guard
+                            # tell a decision from an oversight.
+                            "titanium_champion_search,"
+                            "overnight_selfplay_search,"
+                            "overnight_selfplay_discounted_search,"
+                            "overnight_mixed_search",
                     help="Comma-separated label sources to leave out. The default "
                          "excludes every source that is NOT a game outcome: all "
                          "`*_engine` sources (the engine's own eval), claustro_nn and "
