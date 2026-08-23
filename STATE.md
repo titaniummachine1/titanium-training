@@ -97,6 +97,29 @@ mismatch. No JSON is written; `position_data` stays NULL for new rows.
 must close or it raises. That is the uncounted 935,792 — it will name itself on
 the next cache build rather than being guessed at.
 
+### 12.1 REFRAMED — the `_outcome` allowlist was STARVED, not wrong
+
+`build_cache_from_labels_db.py --allow-source-suffix` defaults to `_outcome`,
+and that default is what produced 12.1's useless cache: 433,676 rows at 99.9%
+extreme. The conclusion drawn was "outcomes are binary, so removing
+`*_engine`/`*_search` removes the only graded target". That is only true while
+the graded outcomes are missing.
+
+`overnight_selfplay_discounted_outcome` ALSO ends in `_outcome`, and it is
+value-discounted: 2.2% extreme, std 0.3996. The allowlist should have admitted
+2.28M graded rows. It admitted almost none of them because 76.5% of their
+positions had never been materialized — so the join dropped exactly the rows
+that would have made the allowlist correct.
+
+So the two findings are the same finding. Materializing the 1.74M is what makes
+the allowlist a good filter rather than a degenerate one. Do NOT reach for
+`*_engine`/`*_search` re-admission (self-distillation) on the strength of 12.1.
+
+MEASURED 2026-08-23 06:18 — materialization complete: **1,746,891 rows** now
+carry state columns and feature vectors, 0 missing records, 0 unusable, in
+26.3 min at 1,000/s. The pending queue is UNCHANGED at 1,746,891, which is the
+invariant the script now enforces.
+
 ### Do NOT train on `training/runs/flywheel/cache_outcome_only`
 
 Measured: **99.9% extreme targets** against the old cache's 46.0%, and 433,676
