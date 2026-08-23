@@ -1605,11 +1605,16 @@ def main():
     from torch.utils.data import IterableDataset
 
     micro_batch = min(args.batch, max(1, len(train_ds)))
+    # Defined BEFORE the branch: the epoch loop reads it unconditionally, and
+    # the streaming (IterableDataset) path never entered the else-branch that
+    # used to be its only assignment -- so a streaming run died with NameError
+    # at the start of epoch 1, after all the data loading had already been paid.
+    _train_sampler = None
     if isinstance(train_ds, IterableDataset):
         train_dl = DataLoader(train_ds, batch_size=None, shuffle=False, num_workers=0)
     else:
         _train_sampler = (BlockShuffleSampler(train_ds, seed=args.seed)
-                          if isinstance(train_ds, CachedDataset) else None)
+                          if isinstance(train_ds, CachedDataset) else None)  # noqa: F841
         if _train_sampler is not None:
             # State the memory situation out loud. A 14.8 GB memmap read at
             # random on a 16 GB box ran at 847 pos/s, faulted 23,548 times a

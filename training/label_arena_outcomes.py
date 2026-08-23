@@ -109,19 +109,17 @@ def main() -> int:
         return 2
 
     written = skipped = 0
-    batch: list[tuple[str, str, float, int]] = []
-
-    def flush():
-        nonlocal written, batch
-        if not batch:
-            return
-        if not args.dry_run:
-            labels.executemany(
-                "INSERT OR IGNORE INTO labels(pos_key, source, value_stm, n_samples) "
-                "VALUES (?,?,?,?)", batch)
-            labels.commit()
-        written += len(batch)
-        batch = []
+    # pos_key -> [sum of values, count]. A position reached in more than one
+    # arena game gets the MEAN of its outcomes, not whichever game the scan hit
+    # first.
+    #
+    # The first version used INSERT OR IGNORE against the (pos_key, source)
+    # primary key, so 340,410 of 1,066,927 move rows (32%) were silently
+    # discarded: a position that appeared in a win and a loss kept a hard +/-1
+    # instead of the ~0 the evidence supports, and the run still reported
+    # success. `label_resolution.merge_outcome_sample` documents this running
+    # mean; it just was not used.
+    acc: dict[str, list] = {}
 
     # ONE ordered scan, not 16,971 per-game queries.
     #
@@ -153,13 +151,34 @@ def main() -> int:
         stm_won = (outcome_p0 == 1) if stm_is_p0 else (outcome_p0 == -1)
         d = last_ply[game_id] - move_num
         v = (args.gamma ** d) * (1.0 if stm_won else -1.0)
-        batch.append((str(pos_key), LABEL_SOURCE, float(v), 1))
+        slot = acc.get(str(pos_key))
+        if slot is None:
+            acc[str(pos_key)] = [float(v), 1]
+        else:
+            slot[0] += float(v)
+            slot[1] += 1
         seen += 1
-        if len(batch) >= BATCH:
-            flush()
-            log(f"  {seen:,} move rows  {written:,} labels  "
-                f"{written/max(1e-9,time.time()-t0):,.0f}/s")
-    flush()
+        if seen % 200000 == 0:
+            log(f"  {seen:,} move rows  {len(acc):,} distinct positions")
+
+    dupes = seen - len(acc)
+    log(f"scanned {seen:,} move rows -> {len(acc):,} distinct positions "
+        f"({dupes:,} repeats averaged rather than discarded)")
+
+    # UPSERT: this reruns over rows an earlier first-wins pass already wrote, so
+    # it must overwrite them, not skip them.
+    items = [(k, LABEL_SOURCE, tot / n, n) for k, (tot, n) in acc.items()]
+    if not args.dry_run:
+        for i in range(0, len(items), BATCH):
+            labels.executemany(
+                "INSERT INTO labels(pos_key, source, value_stm, n_samples) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(pos_key, source) DO UPDATE SET "
+                "value_stm=excluded.value_stm, n_samples=excluded.n_samples",
+                items[i:i + BATCH])
+            labels.commit()
+            log(f"  wrote {min(i+BATCH, len(items)):,}/{len(items):,}")
+    written = len(items)
 
     after = labels.execute(
         "SELECT COUNT(*) FROM labels WHERE source = ?", (LABEL_SOURCE,)).fetchone()[0]
@@ -175,10 +194,22 @@ def main() -> int:
 
     if args.dry_run:
         return 0
-    # Prove it did something. Every component in this project that ate months
-    # returned success having done nothing.
-    if after <= before:
-        print(f"FAILED: wrote no new labels ({before:,} -> {after:,})",
+    # Prove it did something. `after <= before` is the WRONG invariant now:
+    # this upserts in place, so a corrective re-run legitimately leaves the row
+    # count unchanged and would have been reported as failure. What must be
+    # true is that repeated positions carry their MEAN, which shows up as
+    # n_samples > 1 -- impossible under the old first-wins insert, where every
+    # row had n_samples = 1.
+    multi = labels.execute(
+        "SELECT COUNT(*) FROM labels WHERE source = ? AND n_samples > 1",
+        (LABEL_SOURCE,)).fetchone()[0]
+    log(f"  positions with averaged repeats (n_samples>1): {multi:,}")
+    if written == 0:
+        print("FAILED: wrote no labels", file=sys.stderr)
+        return 1
+    if dupes > 0 and multi == 0:
+        print(f"FAILED: {dupes:,} repeated positions were seen but none stored "
+              f"n_samples>1 -- the averaging did not reach the database",
               file=sys.stderr)
         return 1
     return 0

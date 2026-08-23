@@ -242,6 +242,15 @@ def main() -> int:
     try:
         for start in range(0, len(todo), BATCH):
             keys = todo[start:start + BATCH]
+            # Trim to what --limit still allows BEFORE writing. The check used
+            # to sit after the batch committed, so raising BATCH from 4,000 to
+            # 24,000 for throughput silently turned `--limit 100` into 24,000
+            # rows written to the production labels DB.
+            if args.limit:
+                room = args.limit - written
+                if room <= 0:
+                    break
+                keys = keys[:room]
             qs = ",".join("?" * len(keys))
             recs = dict(games.execute(
                 f"SELECT pos_key, position_data FROM positions "

@@ -131,12 +131,34 @@ def main() -> int:
             print("ready", flush=True)
         elif cmd.startswith("go"):
             parts = cmd.split()
-            if len(parts) >= 3 and parts[1] == "nodes":
-                budget = f"nodes={int(parts[2])}"
-            elif len(parts) >= 2:
-                # Titanium's `go <sec>`; ACE takes whole milliseconds.
-                budget = str(max(1, int(round(float(parts[1]) * 1000))))
-            else:
+            try:
+                if len(parts) >= 3 and parts[1] == "nodes":
+                    budget = f"nodes={int(parts[2])}"
+                elif len(parts) >= 3 and parts[1] == "rem":
+                    # `go rem <remaining_sec> [inc <inc_sec>]` -- the CLOCK form
+                    # gate_clock.py uses. The old parser did float("rem") and
+                    # died with an uncaught ValueError, killing the adapter, so
+                    # every clock gate against ACE failed instantly and looked
+                    # like an ACE fault. ACE has no clock concept, only a
+                    # per-move budget, so spend the same fraction Titanium's
+                    # allocator does: remaining/20, plus the increment.
+                    rem = float(parts[2])
+                    inc = 0.0
+                    if "inc" in parts:
+                        i = parts.index("inc")
+                        if i + 1 < len(parts):
+                            inc = float(parts[i + 1])
+                    budget = str(max(1, int(round((rem / 20.0 + inc) * 1000))))
+                elif len(parts) >= 2:
+                    # Titanium's `go <sec>`; ACE takes whole milliseconds.
+                    budget = str(max(1, int(round(float(parts[1]) * 1000))))
+                else:
+                    budget = "50"
+            except (ValueError, IndexError):
+                # Never die on an unparsed budget: a dead adapter is reported by
+                # the harness as an engine crash and aborts the whole match.
+                print(f"info adapter: unparsed budget {cmd!r}, using 50ms",
+                      flush=True)
                 budget = "50"
             mv = ace.genmove(budget, state_of(board))
             print(f"bestmove {mv if mv else '(none)'}", flush=True)
