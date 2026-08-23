@@ -344,3 +344,63 @@ def assert_cache_consistent(cache_dir: str | Path) -> int:
             f"  keys. Rebuilding it wastes ~25 minutes. Neither is what you\n"
             f"  want; truncation is.\n")
     return int(rows)
+
+
+# ─── Guard 7: the canonical databases are the ONLY writable ones ─────────────
+#
+# `training/data/canonical/` also holds 25 GB of superseded stores -- 
+# labels_train_clean.db (11.6 GB), its BACKUP twin, position_store_v2.db,
+# position_teacher_store.db, games.db, labels.db. Every one of them opens
+# cleanly, has plausible tables, and is WRONG. Nothing in the tree refuses
+# them; the rule lived only in CLAUDE.md, which is the weakest possible
+# protection because it works only if someone reads it at the right moment.
+#
+# A path is not a decision. This makes the wrong database refuse.
+
+CANONICAL_GAMES = "games_turso.db"
+CANONICAL_LABELS = "labels_turso.db"
+
+# name -> why it must never be written again
+DEPRECATED_DBS: dict[str, str] = {
+    "labels_train_clean.db": "superseded by labels_turso.db (2026-08-08)",
+    "labels_train_clean.BACKUP.db": "a backup, not a corpus",
+    "labels.db": "pre-Turso, empty since 2026-07-19",
+    "games.db": "pre-Turso game store",
+    "game_store.db": "pre-Turso game store",
+    "position_store_v2.db": "superseded position store",
+    "position_teacher_store.db": "superseded teacher store",
+    "purged_collapse_games_backup.db": "quarantine, restorable, never a source",
+    "quarantine_trash_games_20260816.db": "quarantine of 27,890 fabricated wins",
+}
+
+
+def assert_canonical_db(path, *, writing: bool = True) -> None:
+    """Refuse any database that is not a canonical corpus.
+
+    `writing=False` still refuses the deprecated stores -- reading one is how a
+    measurement ends up describing a corpus that is not the one being trained.
+    """
+    from pathlib import Path as _P
+
+    p = _P(path)
+    name = p.name
+    if name in DEPRECATED_DBS:
+        raise SystemExit(
+            f"\n  REFUSING: {name} is DEPRECATED -- {DEPRECATED_DBS[name]}.\n\n"
+            f"  It opens cleanly and has plausible tables, which is exactly why\n"
+            f"  it is dangerous. The canonical stores are:\n"
+            f"    training/data/canonical/{CANONICAL_GAMES}\n"
+            f"    training/data/canonical/{CANONICAL_LABELS}\n")
+    if name not in (CANONICAL_GAMES, CANONICAL_LABELS):
+        verb = "write to" if writing else "read"
+        raise SystemExit(
+            f"\n  REFUSING to {verb} {p}.\n\n"
+            f"  Only the canonical stores are permitted:\n"
+            f"    {CANONICAL_GAMES}   (game DAG)\n"
+            f"    {CANONICAL_LABELS}  (training corpus)\n\n"
+            f"  If this is a NEW store, it needs a deliberate decision and an\n"
+            f"  entry here -- not a path that happened to be typed.\n")
+    if p.parent.name != "canonical":
+        raise SystemExit(
+            f"\n  REFUSING: {p} has a canonical NAME but is not in canonical/.\n"
+            f"  A copy elsewhere is how two lineages start diverging silently.\n")

@@ -64,6 +64,13 @@ CANON = REPO / "training" / "data" / "canonical"
 GAMES_DB = CANON / "games_turso.db"
 LABELS_DB = CANON / "labels_turso.db"
 
+# Refuse anything that is not a canonical corpus. canonical/ also holds 25 GB of
+# superseded stores that open cleanly and are WRONG; the rule used to live only
+# in CLAUDE.md, which protects nothing at the moment a path is typed.
+from safe_db_ops import assert_canonical_db  # noqa: E402
+assert_canonical_db(GAMES_DB, writing=False)
+assert_canonical_db(LABELS_DB)
+
 # Each engine call is a PROCESS SPAWN (eval-packed-batch), and the engine loads
 # its net on every start. At 250 positions per chunk the backlog needed 2,656
 # spawns and startup dominated: 8 workers ran at 149/s, barely above 6 workers

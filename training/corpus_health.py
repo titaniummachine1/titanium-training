@@ -50,6 +50,13 @@ CANON = REPO / "training" / "data" / "canonical"
 GAMES_DB = CANON / "games_turso.db"
 LABELS_DB = CANON / "labels_turso.db"
 
+# Refuse anything that is not a canonical corpus. canonical/ also holds 25 GB of
+# superseded stores that open cleanly and are WRONG; the rule used to live only
+# in CLAUDE.md, which protects nothing at the moment a path is typed.
+from safe_db_ops import assert_canonical_db  # noqa: E402
+assert_canonical_db(GAMES_DB, writing=False)
+assert_canonical_db(LABELS_DB)
+
 # Sources produced by a player measurably stronger than Titanium.
 # zero.ink is ~300 Elo above us; Claustrophobia is an AlphaZero engine that
 # beats Ka and Zero-Ink; wallz is human/Ishtar-assisted play.
