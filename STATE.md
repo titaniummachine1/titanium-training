@@ -1,3 +1,98 @@
+## SESSION 2026-08-23/24 — READ THIS FIRST
+
+### Engine: v19.8.2 -> v19.8.9, ALL PUSHED (origin/main `565150b`, 383 tests)
+
+The arena still runs **v19.8.2**. Pointing the watcher at
+`engines/pinned/titanium-v19.8.9.exe` is the single highest-value action left
+and needs a human.
+
+| ver | what |
+|---|---|
+| 19.8.6 | multi-thread pondering. Was merged locally for a DAY and never pushed. main pondered 14 nodes at 4 threads (a busy spin) vs ~419,000 after. |
+| 19.8.7 | refuse to emit a move movegen rejects |
+| 19.8.8 | that guard validated against the WRONG position while pondering (my own bug, found in self-review) |
+| 19.8.9 | **ROOT CAUSE**: the root witness was never cleared |
+
+### THE BUG WORTH KNOWING — search could play ILLEGAL walls
+
+    let p = ply.min(WITNESS_PLIES - 1);
+    if uses_walls && p > 0 { cur[0] = parent[p - 1]; }   // inherit
+    else if p > 0          { witness[p].clear(); }       // clear
+    // p == 0 matched NEITHER
+
+`witness[0]` was never cleared and never inherited — it persisted for the life
+of the SESSION, across positions and games. A witness is a set of known shortest
+paths and the cached generator's whole optimisation is that *a wall cutting none
+of them is proven legal WITHOUT a flood*. Stale witnesses meant a wall that
+seals the opponent cut no path that was still real, so it was declared legal
+having never been checked.
+
+    line   e2 e3h d2 c3h c2 e8 c3 e7 f1h a3h d3 f7 h1h g7 d1h g6 e3 g5
+    before c2v -- opponent left with distP1=255, NO path to goal.
+           Deterministic at every budget 10ms..3s, depth 11, rootScore 36364.
+    after  f4h / h6h / h4h, all legal; the emit-time guard never fires.
+    cost   +1.3% wall time at fixed nodes, i.e. inside run-to-run noise.
+
+Found by gating against ACE, where it aborted the match as "FATAL engine crash"
+— neither a crash nor ACE's fault. Three independent generators agreed the move
+was illegal. Pinned by `legal.rs::illegal_wall_regression` (383 tests, was 382).
+
+### Training: STILL NEGATIVE, and one loss was self-inflicted
+
+    -61.4 Elo   outcome-only, no arena data      (1000 games)
+   -220.9 Elo   + search blend + arena data      (1000 games)
+
+**I enabled the lam=0.25 search blend on an argument, against an existing
+measurement** (`barrier-race`: OUTCOME beats SEARCH25/SEARCH50) and it cost 160
+Elo. Reverted; `*_search` sources are now excluded BY NAME so the silent-drop
+guard can tell a decision from an oversight.
+
+RUNNING NOW: `training/run_ablation_chain.py` — same corpus, `_outcome` only,
+WITH the arena data, so the teacher data is measured alone against -61.4.
+Result lands in `training/runs/ablation_chain.log`.
+
+### Corpus: repaired, verified, and the repair did NOT fix training
+
+    LABELLED BUT NO POSITION ROW   699,985 -> 0
+    strong-teacher share             0.401% -> 14.81%
+    extreme targets                   46.0% -> 23.7%
+    positions stored             4,143,439 -> 4,843,424
+
+Four silent drops found and fixed: positions never materialized; a materializer
+that drained the cache builder's queue; a gamma-discount read as an ambiguity
+(97.6% of the graded corpus); and 340,410 arena outcomes discarded by
+INSERT OR IGNORE instead of averaged. `training/corpus_health.py` is the
+standing guard — one command, exits non-zero on a breach.
+
+### ACE/QBR is 41 Elo WEAKER than us — not a teacher
+
+1000 games, 50ms both sides, 1 thread both sides: 557W 439L 4D, **+41.2 Elo
+(lb95 +19.5)**. Its "+127 Elo" is against its own previous champion, exactly
+like zquoridor's "+46.9". Second engine in a row whose wider net (256 accumulator
+vs our NET_H=64) and SCReLU did not become strength.
+
+`tools/binary_match/ace_adapter.py` is the reusable pattern: make a foreign
+engine speak Titanium's session protocol and gate it with the EXISTING harness
+rather than writing a second one. ACE's real interface is `qbp` on stdin —
+`genmove <budget_ms> <state>`; its browser server (hardcoded port 8642, /api/new
+ignoring a start position, 50ms clamp) is a demo limit, not an engine limit.
+
+### Generation: DAG exploration verified ON before any cycle runs
+
+88,713 prefixes; temperature 1.0 at ply 5 decaying 0.95^n on KNOWN branches,
+0 and deterministic once a game leaves the DAG. Both silent-fallback paths in
+`_opening_prefix_index` now announce themselves — either could have turned
+exploration off with nothing in the log saying so.
+
+### What I would do next
+
+1. **Ship v19.8.9 to the arena.** Free, already gated by tests, and the arena
+   is 7 patch versions behind.
+2. Read the ablation result before touching training again.
+3. Engine, not training. Every measured strength gain this project has ever had
+   came from the engine (+187, +136, +115); training has never once produced one.
+4. `6.8` race certificates and the 400-move cap are the two open engine leads.
+
 ## In flight (2026-08-23 ~00:50) — READ THIS FIRST
 
 **A SECOND SESSION (`engine-05`) IS WORKING THIS REPO AND BOX.** It owns
