@@ -558,6 +558,62 @@ class QuoridorDataset(Dataset):
 
 # ── cached dataset (full-corpus memmap) ──────────────────────────────────────
 
+class BlockShuffleSampler(torch.utils.data.Sampler):
+    """Shuffle in contiguous blocks so a bigger-than-RAM cache is read serially.
+
+    `positions.bin` is memory-mapped and `train_indices` is sorted ascending, so
+    a plain `shuffle=True` turns every batch into 256 random 3,808-byte reads
+    scattered over a 14.8 GB file. Once that file exceeds RAM the page cache
+    stops absorbing it and the stage stops being training:
+
+        MEASURED 2026-08-23, 4,099,897-row cache on a 16 GB box
+            847 pos/s          (recorded rate 6,183 cold / 17,017 warm)
+            17% of ONE core    23,548 page faults/s
+            disk 391% busy, queue depth 3
+        The machine crashed shortly after. `assert_training_dominated` cannot
+        see this -- the time IS inside the optimizer loop, waiting on faults.
+
+    So: cut the index space into contiguous BLOCKS, shuffle the block order, and
+    shuffle rows within a WINDOW of blocks. Each block is one sequential read;
+    the window is what keeps batches close to iid.
+
+    This is not an approximation of shuffling that trades away correctness --
+    every position is still visited exactly once per epoch. It only constrains
+    WHICH positions can share a batch, and the cache is written in `ORDER BY
+    pos_key` runs (pos_key is hash-derived), so neighbouring rows are already
+    unrelated in content.
+
+    Not a flag. A setting that must be remembered to get the fast path is the
+    thing hard rule 2 exists to prevent.
+    """
+
+    def __init__(self, dataset, *, block: int = 2048, window: int = 32, seed: int = 0):
+        self.dataset = dataset
+        self.block = int(block)
+        self.window = int(window)
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __iter__(self):
+        n = len(self.dataset)
+        rng = np.random.default_rng(self.seed + self.epoch)
+        n_blocks = (n + self.block - 1) // self.block
+        order = rng.permutation(n_blocks)
+        for start in range(0, n_blocks, self.window):
+            chunk = order[start:start + self.window]
+            parts = [np.arange(b * self.block, min((b + 1) * self.block, n),
+                               dtype=np.int64) for b in chunk]
+            idx = np.concatenate(parts)
+            rng.shuffle(idx)
+            yield from idx.tolist()
+
+
 class CachedDataset(Dataset):
     """Streams positions from a pre-built feature cache (build_feature_cache.py).
 
@@ -1552,10 +1608,32 @@ def main():
     if isinstance(train_ds, IterableDataset):
         train_dl = DataLoader(train_ds, batch_size=None, shuffle=False, num_workers=0)
     else:
+        _train_sampler = (BlockShuffleSampler(train_ds, seed=args.seed)
+                          if isinstance(train_ds, CachedDataset) else None)
+        if _train_sampler is not None:
+            # State the memory situation out loud. A 14.8 GB memmap read at
+            # random on a 16 GB box ran at 847 pos/s, faulted 23,548 times a
+            # second and took the machine down -- and nothing in the log said why.
+            _bytes = len(train_ds) * CachedDataset.FV_LEN * 4
+            _avail = None
+            try:
+                import psutil  # type: ignore
+                _avail = psutil.virtual_memory().available
+            except Exception:
+                pass
+            _m = f"  train set: {_bytes / 1e9:.1f} GB memmapped"
+            if _avail:
+                _m += f", {_avail / 1e9:.1f} GB RAM available"
+                if _bytes > _avail:
+                    _m += ("  -- LARGER THAN RAM: reads are block-sequential, "
+                           "not random. If pos/s stays far below ~6,000 the box "
+                           "is paging and the stage is broken, not slow.")
+            print(_m, flush=True)
         train_dl = DataLoader(
             train_ds,
             batch_size=micro_batch if args.micro else args.batch,
-            shuffle=True,
+            shuffle=None if _train_sampler is not None else True,
+            sampler=_train_sampler,
             num_workers=0,
             # CachedDataset.__getitems__ returns one pre-collated batch; the
             # sampler and shuffle RNG are untouched, so batches are identical.
@@ -1765,6 +1843,9 @@ def main():
             from epoch_weight_diagnostics import EpochWeightDiagnostics
 
             weight_diag = EpochWeightDiagnostics()
+        if _train_sampler is not None:
+            # Without this, every epoch replays one block permutation.
+            _train_sampler.set_epoch(epoch)
         print(f"\n--- epoch {epoch + 1}/{end_epoch} start ---", flush=True)
 
         if isinstance(train_ds, CachedDataset):
