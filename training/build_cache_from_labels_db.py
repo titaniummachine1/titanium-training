@@ -65,7 +65,7 @@ def main() -> int:
                          "positions keep the value they had; --force "
                          "--rebuild-features refreshes them corpus-wide.")
     ap.add_argument("--allow-source-suffix",
-                    default="_outcome",
+                    default="_outcome,_search",
                     help="Comma-separated SUFFIXES a label source must end with "
                          "to be trained on. Default `_outcome`: only real game "
                          "outcomes. This is an ALLOWLIST and it takes precedence "
@@ -73,7 +73,20 @@ def main() -> int:
                          "-- the old one missed every *_search source, so ~42%% "
                          "of labels were model opinion including the champion's "
                          "own search. Pass an empty string to fall back to the "
-                         "denylist.")
+                         "denylist. "
+                         "DEFAULT IS `_outcome,_search` (changed 2026-08-23). "
+                         "`_outcome` alone starved the Stockfish-style blend: "
+                         "1,495,875 positions carry BOTH an outcome and a search "
+                         "value, and `lam*search + (1-lam)*outcome` (lam=0.25, "
+                         "matching Claustrophobia's selfplay.q_mix) could never "
+                         "execute because no soft row survived the filter. The "
+                         "corpus is 99.6%% our OWN self-play, so raw outcomes "
+                         "encode who blundered less at the generation time "
+                         "control rather than who was objectively winning; the "
+                         "search side is the only correction available. A better "
+                         "path you have to remember to switch on is what hard "
+                         "rule 2 exists to prevent, so it is the default. "
+                         "`*_engine` and `*_nn` still never match either suffix.")
     ap.add_argument("--exclude-sources",
                     default="oracle_mixed_outcome,oracle_selfplay_outcome,"
                             "oracle_selfplay_engine,oracle_mixed_engine,"
@@ -82,7 +95,14 @@ def main() -> int:
                             "pool_selfplay_engine,pool_prior_epoch_engine,"
                             "pool_generation_engine,pool_v17_vs_v16_engine,"
                             "zeroink_engine,zeroink_nn,wallz_engine,"
-                            "claustro_selfplay_engine",
+                            "claustro_selfplay_engine,"
+                            # Raw self-eval, i.e. self-distillation. Excluded
+                            # DELIBERATELY and by name -- it was previously
+                            # dropped only because it matched no allowed suffix,
+                            # which is an accident that happens to be right and
+                            # is therefore worse than a decision.
+                            "overnight_selfplay_discounted_engine,"
+                            "selfplay_teacher_eval",
                     help="Comma-separated label sources to leave out. The default "
                          "excludes every source that is NOT a game outcome: all "
                          "`*_engine` sources (the engine's own eval), claustro_nn and "
@@ -364,6 +384,51 @@ def main() -> int:
             {where}
             ORDER BY l.pos_key, l.source
         """
+    # ── No source may be dropped SILENTLY. ───────────────────────────────────
+    #
+    # Every filter in this file fails quiet, and it has cost the project twice
+    # in one day: `_outcome` alone starved the Stockfish blend (1,495,875
+    # blendable positions unused), and `claustrophobia_arena` -- 26,532 REAL
+    # outcomes from the strongest teacher in the corpus -- matched neither
+    # allowlist suffix and vanished because of how it was NAMED.
+    #
+    # So the build now enumerates what it is about to throw away. A source named
+    # in --exclude-sources is a deliberate choice and passes. A source excluded
+    # merely because nobody thought about it is a REFUSAL: that is the accident,
+    # and it is invisible in every number downstream.
+    _all_sources = {s: n for s, n in con.execute(
+        "SELECT source, COUNT(*) FROM labels GROUP BY source")}
+    _deliberate = set(excluded)
+    _kept, _dropped = {}, {}
+    for _s, _n in _all_sources.items():
+        _in = (any(_s.endswith(suf) for suf in allow_suffix) if allow_suffix
+               else _s not in _deliberate)
+        if _in and _s not in _deliberate:
+            _kept[_s] = _n
+        else:
+            _dropped[_s] = _n
+    print(f"  label sources: {len(_kept)} kept ({sum(_kept.values()):,} labels), "
+          f"{len(_dropped)} dropped ({sum(_dropped.values()):,})", flush=True)
+    _accidental = {s: n for s, n in _dropped.items()
+                   if s not in _deliberate and n >= 1000}
+    for _s, _n in sorted(_dropped.items(), key=lambda kv: -kv[1]):
+        _why = "named in --exclude-sources" if _s in _deliberate else \
+               "MATCHES NO ALLOWED SUFFIX"
+        print(f"      dropped {_n:>10,}  {_s}  ({_why})", flush=True)
+    if _accidental:
+        raise SystemExit(
+            "\n  REFUSING: these sources are excluded by NAMING ACCIDENT, not by "
+            "choice.\n\n"
+            + "".join(f"    {n:>10,}  {s}\n" for s, n in
+                      sorted(_accidental.items(), key=lambda kv: -kv[1]))
+            + "\n  They match none of the allowed suffixes "
+            f"({', '.join(allow_suffix) or 'n/a'}) and are not named in\n"
+            "  --exclude-sources, so they would be dropped without a word -- the\n"
+            "  exact way 26,532 Claustrophobia arena OUTCOMES disappeared from a\n"
+            "  corpus that is 99.6% our own self-play.\n\n"
+            "  Either add the suffix, rename the source, or name it explicitly in\n"
+            "  --exclude-sources to say you meant it.\n")
+
     cur = con.execute(query, params)
     if allow_suffix:
         print(f"  ALLOWLIST -- label sources must end with: {', '.join(allow_suffix)}",

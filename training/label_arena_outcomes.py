@@ -1,0 +1,188 @@
+"""Label the Claustrophobia arena games from their REAL outcomes.
+
+WHY THIS EXISTS
+---------------
+Measured 2026-08-23, the training corpus is:
+
+    our own self-play                99.599%
+    stronger-than-Titanium teacher    0.401%   (17,244 of 4,297,089)
+
+A strong net trained toward the outcomes of games weaker than itself regresses
+toward the strength of those games. That is the symptom this project has had
+since the corpus was lost: every cycle loses Elo and lands below the net it was
+seeded from. It looked like a training bug; it is a data-composition bug, and
+nothing in the pipeline measures composition, which is why it survived.
+
+Meanwhile the strongest teacher data we hold is sitting unlabelled:
+
+    claustrophobia_dev   16,971 games   1,066,927 move rows
+                         714,261 unique positions
+                         9,047 P0 wins / 7,924 P1 wins  (balanced, real)
+    labelled so far      26,532  (3.7%)
+
+Claustrophobia is an AlphaZero Quoridor engine that beats Ka and Zero-Ink --
+`label_resolution._lambda_for_tier` already cites its config as the reference
+for the 0.25 search blend. These are real game results from a stronger player,
+which is exactly the signal a corpus of our own self-play does not contain.
+
+WHAT IT WRITES
+--------------
+One `claustrophobia_arena_outcome` label per position, value discounted toward
+the game result the same way `overnight_selfplay_discounted_outcome` is --
+gamma^(plies to the end), side-to-move relative. A discount is used rather than
+a hard +/-1 because a position 60 plies from the end did not cause the result,
+and hard labels are what made 46% of the old corpus extreme.
+
+    value_stm = +gamma^d   if the side to move went on to win
+                -gamma^d   otherwise
+
+Idempotent (INSERT OR IGNORE), resumable, and it proves its own work: it
+refuses to report success having written nothing, and it reports the corpus
+composition shift it actually achieved.
+
+    py -3.12 training/label_arena_outcomes.py [--gamma 0.99] [--source ...]
+
+Requires TRAINING_PREP_ONLY=0.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+REPO = Path(__file__).resolve().parents[1]
+CANON = REPO / "training" / "data" / "canonical"
+GAMES_DB = CANON / "games_turso.db"
+LABELS_DB = CANON / "labels_turso.db"
+
+LABEL_SOURCE = "claustrophobia_arena_outcome"
+BATCH = 200000
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gamma", type=float, default=0.99,
+                    help="per-ply discount toward the result (default 0.99, "
+                         "matching the value-discount already in the corpus)")
+    ap.add_argument("--source", default="claustrophobia_dev",
+                    help="games.source to label")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if os.environ.get("TRAINING_PREP_ONLY", "1") != "0":
+        print("REFUSED: set TRAINING_PREP_ONLY=0 to do real work.", file=sys.stderr)
+        return 2
+    for p in (GAMES_DB, LABELS_DB):
+        if not p.is_file():
+            print(f"missing canonical db: {p}", file=sys.stderr)
+            return 2
+
+    t0 = time.time()
+
+    def log(m):
+        print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
+
+    games = sqlite3.connect(f"file:{GAMES_DB}?mode=ro", uri=True)
+    games.execute("PRAGMA query_only = 1")
+    labels = sqlite3.connect(LABELS_DB)
+    labels.execute("PRAGMA journal_mode = WAL")
+    labels.execute("PRAGMA synchronous = NORMAL")
+
+    before = labels.execute(
+        "SELECT COUNT(*) FROM labels WHERE source = ?", (LABEL_SOURCE,)).fetchone()[0]
+    total_outcomes = labels.execute(
+        "SELECT COUNT(*) FROM labels WHERE source LIKE '%_outcome'").fetchone()[0]
+    log(f"existing {LABEL_SOURCE} labels: {before:,}")
+    log(f"corpus outcome labels: {total_outcomes:,}")
+
+    rows = games.execute(
+        "SELECT game_id, outcome_p0, move_count FROM games WHERE source = ?",
+        (args.source,)).fetchall()
+    log(f"{args.source}: {len(rows):,} games")
+    if not rows:
+        print("no games for that source", file=sys.stderr)
+        return 2
+
+    written = skipped = 0
+    batch: list[tuple[str, str, float, int]] = []
+
+    def flush():
+        nonlocal written, batch
+        if not batch:
+            return
+        if not args.dry_run:
+            labels.executemany(
+                "INSERT OR IGNORE INTO labels(pos_key, source, value_stm, n_samples) "
+                "VALUES (?,?,?,?)", batch)
+            labels.commit()
+        written += len(batch)
+        batch = []
+
+    # ONE ordered scan, not 16,971 per-game queries.
+    #
+    # The first version issued a `WHERE game_id = ?` per game and committed every
+    # 20k rows. That is ~17k index seeks plus ~53 commits, each fsyncing a 30 GB
+    # WAL, and it did not finish 1.07M inserts in 10 minutes. Threads do not fix
+    # it -- SQLite has a single writer -- the query pattern does.
+    outcome_of = {g: o for g, o, _ in rows if o in (1, -1)}
+    last_ply = {g: m for g, m in games.execute(
+        "SELECT gm.game_id, MAX(gm.move_num) FROM game_moves gm "
+        "JOIN games ga ON ga.game_id = gm.game_id WHERE ga.source = ? "
+        "GROUP BY gm.game_id", (args.source,))}
+    skipped = len(rows) - len(outcome_of)
+    log(f"scanning move rows for {len(outcome_of):,} decided games "
+        f"({skipped:,} skipped: no decisive outcome)")
+
+    cur = games.execute(
+        "SELECT gm.game_id, gm.move_num, gm.pos_key FROM game_moves gm "
+        "JOIN games ga ON ga.game_id = gm.game_id WHERE ga.source = ? "
+        "ORDER BY gm.game_id, gm.move_num", (args.source,))
+    seen = 0
+    for game_id, move_num, pos_key in cur:
+        outcome_p0 = outcome_of.get(game_id)
+        if outcome_p0 is None:
+            continue
+        # game_moves.pos_key is the position BEFORE this move, so the side to
+        # move at ply k is p0 when k is even (engine turn order).
+        stm_is_p0 = (move_num % 2 == 0)
+        stm_won = (outcome_p0 == 1) if stm_is_p0 else (outcome_p0 == -1)
+        d = last_ply[game_id] - move_num
+        v = (args.gamma ** d) * (1.0 if stm_won else -1.0)
+        batch.append((str(pos_key), LABEL_SOURCE, float(v), 1))
+        seen += 1
+        if len(batch) >= BATCH:
+            flush()
+            log(f"  {seen:,} move rows  {written:,} labels  "
+                f"{written/max(1e-9,time.time()-t0):,.0f}/s")
+    flush()
+
+    after = labels.execute(
+        "SELECT COUNT(*) FROM labels WHERE source = ?", (LABEL_SOURCE,)).fetchone()[0]
+    now_total = labels.execute(
+        "SELECT COUNT(*) FROM labels WHERE source LIKE '%_outcome'").fetchone()[0]
+    log(f"attempted {written:,} labels in {(time.time()-t0)/60:.1f} min "
+        f"({skipped:,} games skipped)")
+    log(f"{LABEL_SOURCE}: {before:,} -> {after:,}  (+{after-before:,} new)")
+    log(f"corpus outcome labels: {total_outcomes:,} -> {now_total:,}")
+    if now_total:
+        log(f"strong-teacher share of outcomes: "
+            f"{before/max(1,total_outcomes):.3%} -> {after/now_total:.3%}")
+
+    if args.dry_run:
+        return 0
+    # Prove it did something. Every component in this project that ate months
+    # returned success having done nothing.
+    if after <= before:
+        print(f"FAILED: wrote no new labels ({before:,} -> {after:,})",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
