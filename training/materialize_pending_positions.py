@@ -64,7 +64,11 @@ CANON = REPO / "training" / "data" / "canonical"
 GAMES_DB = CANON / "games_turso.db"
 LABELS_DB = CANON / "labels_turso.db"
 
-BATCH = 4000
+# Each engine call is a PROCESS SPAWN (eval-packed-batch), and the engine loads
+# its net on every start. At 250 positions per chunk the backlog needed 2,656
+# spawns and startup dominated: 8 workers ran at 149/s, barely above 6 workers
+# at 151/s. Bigger batches amortise the startup over more positions.
+BATCH = 24000
 COLS = list(STATE_COLUMNS)
 TURN_IDX = COLS.index("turn")
 
@@ -111,6 +115,11 @@ def featurize_packed(chunk):
     engine, items = chunk
     if not items:
         return []
+    # One core per engine. This function runs in a pool of N workers, each
+    # spawning its own engine, so the engine must NOT also fan out to 8 rayon
+    # threads -- that is N*8 threads on N cores. Measured: 6 workers 151/s vs
+    # 8 workers 149/s before this, i.e. more workers made it slower.
+    os.environ["TITANIUM_EVAL_THREADS"] = "1"
     payload = [(i, packed) for i, (_k, packed) in enumerate(items)]
     try:
         records = eval_packed_batch(payload, Path(engine))
@@ -260,7 +269,7 @@ def main() -> int:
                     order.append(key)
             rows = []
             if packed_items:
-                CH = 250
+                CH = 3000
                 chunks = [(str(args.engine), packed_items[i:i + CH])
                           for i in range(0, len(packed_items), CH)]
                 produced = 0
