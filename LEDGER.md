@@ -5,6 +5,46 @@ commit hash.** A number without those is a rumour.
 
 ---
 
+## 2026-08-23 — arena teacher + search blend: -220.9 Elo, STRONGLY NEGATIVE
+
+| field | value |
+|---|---|
+| A | candidate `7386a5061007` — 2 epochs on the repaired corpus |
+| B | seed `acbcf9d6c5de` = `training/runs/flywheel/champion.bin` |
+| engine | `titanium-v19.8.8.exe`, IDENTICAL both sides, so this isolates the NET |
+| games | 1000, seed 20260823, 6 workers, fixed 10,000 nodes, resumed 0, errors 0 |
+| result | **219 W – 781 L – 0 D** |
+| score | **0.2190**  lb95 **0.1945** |
+| approx Elo | **-220.9** (lb95 -246.9) |
+
+**Worse than the -61.4 baseline by 160 Elo.** Three things changed at once and
+I said so in advance, so this cannot attribute blame on its own:
+
+    1. arena teacher data       0.401% -> 14.81% strong-teacher share
+    2. the lambda=0.25 SEARCH blend enabled (allowlist `_outcome,_search`)
+    3. repeated arena outcomes averaged instead of first-wins
+
+**The blend is the prime suspect, and enabling it was my error.** `barrier-race`
+had ALREADY measured this: OUTCOME beats SEARCH25 and SEARCH50. I changed the
+default to `_outcome,_search` on the argument that the allowlist was "starved",
+which was a good argument about the GRADED outcomes and an unjustified extension
+to the search labels. I overrode a measured negative with reasoning, and it cost
+160 Elo. Reverted.
+
+Corpus state was verified sound before training, so this is not a plumbing
+failure: cache 4,799,882 rows all four sidecars consistent, 100% of vectors
+reused (0 recomputed), `LABELLED BUT NO POSITION ROW` 0, accounting closing
+exactly, targets 23.7% extreme against the 46.0% baseline.
+
+val_loss 0.79678 against the previous run's 0.46937 — not comparable across a
+changed target distribution, and another reminder that val_loss says nothing
+about strength: it FELL all the way through the run that gated -61.4.
+
+Next: ablate. Same corpus, `_outcome` only, so the arena data is measured on its
+own instead of confounded with the blend.
+
+---
+
 ## 2026-08-23 — Titanium vs ACE/QBR barrier-race: +41.2 Elo, PROVEN
 
 | field | value |

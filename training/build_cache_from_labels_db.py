@@ -65,7 +65,7 @@ def main() -> int:
                          "positions keep the value they had; --force "
                          "--rebuild-features refreshes them corpus-wide.")
     ap.add_argument("--allow-source-suffix",
-                    default="_outcome,_search",
+                    default="_outcome",
                     help="Comma-separated SUFFIXES a label source must end with "
                          "to be trained on. Default `_outcome`: only real game "
                          "outcomes. This is an ALLOWLIST and it takes precedence "
@@ -74,19 +74,15 @@ def main() -> int:
                          "of labels were model opinion including the champion's "
                          "own search. Pass an empty string to fall back to the "
                          "denylist. "
-                         "DEFAULT IS `_outcome,_search` (changed 2026-08-23). "
-                         "`_outcome` alone starved the Stockfish-style blend: "
-                         "1,495,875 positions carry BOTH an outcome and a search "
-                         "value, and `lam*search + (1-lam)*outcome` (lam=0.25, "
-                         "matching Claustrophobia's selfplay.q_mix) could never "
-                         "execute because no soft row survived the filter. The "
-                         "corpus is 99.6%% our OWN self-play, so raw outcomes "
-                         "encode who blundered less at the generation time "
-                         "control rather than who was objectively winning; the "
-                         "search side is the only correction available. A better "
-                         "path you have to remember to switch on is what hard "
-                         "rule 2 exists to prevent, so it is the default. "
-                         "`*_engine` and `*_nn` still never match either suffix.")
+                         "DO NOT add `_search` here. It was tried on 2026-08-23 "
+                         "(1,495,875 positions carry both an outcome and a search "
+                         "value, so lam=0.25 blending becomes possible) and the "
+                         "net gated **-220.9 Elo**, against -61.4 for the same "
+                         "corpus without it. `barrier-race` had already measured "
+                         "OUTCOME beating SEARCH25 and SEARCH50; enabling it "
+                         "overrode a measured negative with an argument and cost "
+                         "160 Elo. `*_engine` and `*_nn` never match this suffix "
+                         "and must not be added either.")
     ap.add_argument("--exclude-sources",
                     default="oracle_mixed_outcome,oracle_selfplay_outcome,"
                             "oracle_selfplay_engine,oracle_mixed_engine,"
