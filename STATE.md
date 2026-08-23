@@ -33,6 +33,32 @@ did not finish in 12 minutes. Dry run over 20,000 keys: **0 missing records,
 
 The draft's DESIGN, however, was not sound, and the reason is worth keeping:
 
+### The materializer also drained the cache builder's queue (caught, fixed)
+
+`cache_pending_positions` is `build_cache_from_labels_db`'s work queue — with
+`bootstrapped=1`, `--incremental` sets `pending_only=True` and the build's
+position query is driven ENTIRELY by that table. The builder deletes a key only
+once the row reaches `positions.bin`.
+
+The materializer deleted on write. 168,000 positions got a row, a feature
+vector, and **no path into the cache** — materialized and then silently never
+trained on, with every downstream count still looking fine. That is the same
+silent drop Phase 12.2 exists to fix, reproduced by the tool written to fix it.
+
+Its success check demanded the queue SHRINK, so the drain would have been
+reported as proof of work. **A proof-of-work check that asserts the wrong
+invariant will certify the bug.** It now refuses when the pending count changes
+at all.
+
+Recovered exactly: `INSERT OR IGNORE INTO cache_pending_positions(pos_key)
+SELECT pos_key FROM positions WHERE state_schema IS NOT NULL` took
+1,578,891 -> 1,746,891, and the rows keep their columns so the resume skips
+them. Fix is `3d06cda7`.
+
+Also: run 1 died at 01:47 with a multiprocessing spawn error the moment the
+session dropped — same disease as the flywheel loop. Run 2 is launched
+DETACHED via `Start-Process`, log `training/runs/materialize_20260823.log`.
+
 ### The blob was hiding two invisible bugs — state is in COLUMNS now
 
 `position_data` as an unlabelled blob forced every reader to guess a
