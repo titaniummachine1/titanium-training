@@ -209,9 +209,14 @@ def main() -> int:
                 rows.append((key, cols[TURN_IDX], fv, *cols))
             if rows and not args.dry_run:
                 labels.executemany(upsert, rows)
-                labels.executemany(
-                    "DELETE FROM cache_pending_positions WHERE pos_key = ?",
-                    [(r[0],) for r in rows])
+                # DO NOT drain cache_pending_positions here. That queue belongs
+                # to build_cache_from_labels_db, which deletes a key only once
+                # the row is actually appended to positions.bin. The first
+                # version of this script drained it on write, which gave every
+                # materialized position a row, a feature vector, and NO PATH
+                # INTO THE CACHE -- materialized and then silently never
+                # trained on, which is the exact failure this whole lead is
+                # about. 168,000 rows went that way before it was caught.
                 labels.commit()
             written += len(rows)
             if written and (start // BATCH) % 10 == 0:
@@ -239,9 +244,16 @@ def main() -> int:
     if written == 0:
         print("FAILED: wrote 0 rows while work remained", file=sys.stderr)
         return 1
-    if not args.dry_run and not args.limit and remaining >= total_pending:
-        print(f"FAILED: pending did not shrink ({total_pending:,} -> "
-              f"{remaining:,})", file=sys.stderr)
+    # ...and prove it did NOT do the one thing it must never do. The pending
+    # queue is the cache builder's, and a key removed from it before the row
+    # reaches positions.bin is a position that is materialized and then never
+    # trained on -- invisible, because every count downstream still looks fine.
+    if not args.dry_run and remaining != total_pending:
+        print(f"FAILED: the pending queue changed ({total_pending:,} -> "
+              f"{remaining:,}). This script must only ADD positions rows; "
+              f"draining cache_pending_positions is build_cache_from_labels_db's "
+              f"job and it does it when the row is appended to the cache.",
+              file=sys.stderr)
         return 1
     return 0
 
