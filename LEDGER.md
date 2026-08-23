@@ -5,6 +5,43 @@ commit hash.** A number without those is a rumour.
 
 ---
 
+## 2026-08-23 — Titanium vs ACE/QBR barrier-race: +41.2 Elo, PROVEN
+
+| field | value |
+|---|---|
+| A | `titanium-v19.8.7` @ `eda8d8a`, pinned `engines/pinned/titanium-v19.8.7.exe` |
+| B | ACE/QBR barrier-race `gen_r3.qnn` (sha 8f2eace6), via `tools/binary_match/ace_adapter.py` |
+| games | 1000, seed 20260823, 8 workers, canonical 39-line arena opening book |
+| time control | fixed 50 ms/move BOTH sides, 1 thread both sides |
+| result | **557 W – 439 L – 4 D** |
+| score | **0.5590** |
+| Wilson lb95 | **0.5281** (clears 0.5) |
+| approx Elo | **+41.2** (lb95 **+19.5**) |
+| integrity | errors 0, early_stop None, resumed_games 0 |
+
+**ACE/QBR is NOT a stronger teacher.** Its README claims "+127 Elo", but that is
+against its OWN previous champion; measured against us it is 41 Elo weaker. This
+is the same verdict already recorded for the JS `ace1-fast` (68.0% vs our 75.7%
+on independent positions), now established for the NATIVE engine, which is a
+different artifact with a different net (dims 547,8,256,32,1, a 256-wide
+accumulator against our NET_H=64). A wider net and SCReLU did not become
+strength — the second engine in a row where that is true.
+
+So the teacher search is back to Claustrophobia (an AlphaZero engine that beats
+Ka and Zero-Ink), whose 726,517 arena outcomes were labelled earlier today.
+
+Caveats, stated rather than buried: 50 ms is a fast control and ACE was held to
+1 thread to match Titanium (its own default is 4). A longer control or a
+thread-for-thread comparison could move this; it does not move the sign at
+50 ms.
+
+Method note: ACE was gated through the EXISTING harness via an adapter that
+speaks Titanium's session protocol, not a bespoke match loop, so this result
+inherits the harness's opening enforcement, colour balancing, stale-resume
+refusal and budget proof.
+
+---
+
 ## 2026-08-23 — graded targets do NOT fix training: -61.4 Elo, NEGATIVE
 
 | field | value |
