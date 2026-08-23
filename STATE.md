@@ -97,6 +97,50 @@ mismatch. No JSON is written; `position_data` stays NULL for new rows.
 must close or it raises. That is the uncounted 935,792 — it will name itself on
 the next cache build rather than being guessed at.
 
+### The cache outgrew RAM, and that crashed the box twice
+
+`positions.bin` is 15.6 GB, the train split 14.8 GB, this machine has 16 GB.
+Training read it at RANDOM:
+
+    847 pos/s        (recorded 6,183 cold / 17,017 warm)
+    17% of ONE core  23,548 page faults/s
+    disk 391% busy, queue depth 3
+
+That is not slow training, it is the box being driven into the ground, and it
+went down shortly after the sample. `assert_training_dominated` CANNOT catch
+this — the time is inside the optimizer loop, waiting on faults.
+
+Two causes, the second worth knowing:
+  1. `DataLoader(shuffle=True)` over a memmap.
+  2. `epoch_indices_low_visits_first` tie-broke with a RANDOM permutation. With
+     100% of 4,099,897 rows at visits=0 its lexsort degenerated to a pure
+     shuffle — carrying NO priority information at all while scattering every
+     read across 14.8 GB. It was doing nothing but destroying locality.
+
+Fixed in `345b9f14`: tie-break by row index (same semantics, verified same
+membership, epoch array now in reading order) and a `BlockShuffleSampler` —
+2,048-row blocks, block order shuffled, rows shuffled inside a 32-block window,
+reshuffled per epoch, every position still visited exactly once. Not a flag.
+
+    MEASURED: 847 -> 8,056 pos/s (9.5x). Epoch 71 min -> ~8 min.
+
+The trainer now prints train-set bytes against available RAM at startup, so
+paging is visible before it costs an hour and a reboot.
+
+### `champion.bin` IS NOT THE CHAMPION
+
+    champion.bin              acbcf9d6c5de   ladder rank 2, +85.6
+    pool/net_9534c43053d1.bin 9534c43053d1   ladder rank 1, +92.5
+
+`champion.bin` is byte-identical to `pool/net_acbcf9d6c5de.bin`. `9534c43053d1`
+took the top rating on cycle 4 and the file was never repointed, though
+CLAUDE.md says it follows the RATING. So the training seed, any gate baseline
+and any deploy reading that path silently use the SECOND-best net.
+
+Re-read cycle 8's "trained FROM the champion, gated -95.4 Elo" with this in
+mind — check which file it actually loaded. Use `py -3.12 training/ladder.py`
+for the rating and `pool/net_<id>.bin` for the weights; the pool keeps every net.
+
 ### 12.2 WAS BLOCKED TWICE — materialization was necessary, NOT sufficient
 
 With all 1,746,891 positions present, the cache build still dropped
