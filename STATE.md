@@ -1,3 +1,106 @@
+## BACKLOG — designed this session, none of it built yet
+
+Ranked by (measured evidence) x (cost). Items 1-2 use assets already on disk.
+
+### 1. RE-GATE THE EXISTING POLICY HEAD AT 1000 GAMES  <- do this first
+`HANDOFF_POLICY_HEAD.md` records it as "parity, does not merge". That verdict is
+a MEASUREMENT FAILURE, not a result:
+
+    nodes  76,611 vs 88,139  (-13%)
+    nps    747k   vs 627k    (+19%)
+    => 0.1026s vs 0.1406s to the same depth = 27% faster = +0.29 ply
+    judged by 100 games, whose 95% interval is +/-68 Elo
+
+A +20 Elo effect is invisible at 100 games. The branch and weights exist; the
+run costs ~20 min. Also untested and flagged in that handoff: LMR thresholds are
+still tuned for CAT's heat distribution, not policy's `exp(-gap)` -- "a likely
+source of free Elo".
+
+Trained on 10,304 zero.ink labels and still hit 55.7% top-1 / mean_rank 3.32.
+That is a floor, not a ceiling.
+
+### 2. STORE ROOT MOVE ORDERINGS (the missing policy training data)
+The engine ALREADY emits per search and we throw away:
+
+    "rootMoves":[{"move":"e8","score":-153,"rank":1}, ...]
+
+`labels` stores one scalar per (pos_key, source); there is NO move-level table.
+Proposed, deduplicated like everything else:
+
+    CREATE TABLE move_policy (
+        pos_key TEXT, source TEXT, move_id INTEGER,
+        score INTEGER,   -- cp from the deep search
+        rank  INTEGER,
+        PRIMARY KEY (pos_key, source, move_id)
+    ) WITHOUT ROWID
+
+Gives a policy net both targets: WHICH move and HOW MUCH better. This is what
+removes the "trained on almost no data" problem.
+
+### 3. CLAUSTROPHOBIA CHAMPION AS A POLICY+VALUE TEACHER
+`~/Downloads/champion_3a2d6d70.pt` -- TorchScript, 20x256 residual tower with
+Squeeze-Excitation, ~25M params, THREE heads:
+
+    input  16 planes x 9x9
+    output policy 209 logits (81 pawn dests + 128 walls) + value + aux
+    CPU    3 pos/s   <- unusable for bulk labelling on this box
+
+Known blocker, with the fix already written down: 45% of walls are unmappable
+from its policy indices. Do NOT hand-derive the transform (three attempts, all
+half-right, tops out 14.4%). Use `index_to_move` from claustrophobia's
+`action.rs` and read the mapping off PER POSITION.
+
+This is also the ONLY real GPU case in the project -- a 25M-param conv net is
+compute-bound, unlike our NNUE. DirectML would pay here and nowhere else.
+
+### 4. PATHMIX-STYLE WALL ORDERING (nearly free)
+Ordering's tier chain ends `else { 0 }`, so an unseen wall with no CAT heat
+scores EXACTLY 0 -- ~110 mutually unordered moves at fresh nodes. `NodeWitness`
+already caches shortest-path witnesses for BOTH players ("Eval can use this
+instead of doing its own flood"), so:
+
+    delta ~= (cuts opponent witness) - (cuts own witness)
+    score += K * delta        # log-space form of prior * exp(0.4*delta)
+
+Applied ONLY in the zero tier, so it re-orders within plausibility and cannot
+promote a move the real heuristics rank. Competes with item 1 for the same slot;
+1 is the learned version, this is the free hand-crafted one.
+
+### 5. LAZY EVAL / DUAL NET
+Measured ceiling: the net is 35.6% of search wall time, so a FREE eval buys
+1.55x nodes = +0.41 ply at b_eff 2.94. Realistic capture ~1.25x = +0.2 ply.
+Stockfish's trigger is per-POSITION (small net when simpleEval is lopsided);
+the per-MOVE variant maps better onto alpha-beta. Note int16 already buys
+h=64 -> h=128 for +16% NNUE time, i.e. a BIGGER net is nearly free first.
+
+### 6. SKIP-AHEAD ITERATIVE DEEPENING
+ID bundles five services; policy replaces only the first:
+
+    move ordering (TT)          <- policy can replace
+    anytime move                <- cannot; needs a completed search
+    aspiration window seed      <- not from policy; the VALUE net could
+    time feedback (lastIterMs)  <- cannot; needs iterations
+    best-move stability         <- cannot; needs iterations
+
+Cost is concentrated in the LAST shallow iteration: at b_eff 2.94 and depth 13,
+depth 12 alone is ~22% of total, depths 7-11 are ~4%, depths 1-6 are ~0.06%.
+So the insurance is nearly free (1% of the clock still reaches depth ~8-9) but
+the saving requires policy to substitute for depth-(D-1) ordering.
+
+MEASURE FIRST, it sets the bar: how much slower is a DIRECT depth-D search than
+ID-to-D today? 1.3x slower means the scheme pays; 4x means only the
+insurance-only version is worth building.
+
+### 7. ENGINE CORRECTNESS (highest historical value)
+6.8 race certificates -- `pawns_are_race_separated` is a Chebyshev>2 guard,
+`one_wall_nonholder_winner` has no pawn-interaction guard, barrier-race RETRACTED
+race1w's soundness. Same family as tonight's illegal-wall bug. Every large Elo
+gain this project ever measured came from correctness: +187 (movetime capped at
+depth 1), +136 (v19.7.3), and tonight's root-cause fix.
+
+Also open: the arena adjudicates draws by a 400-MOVE CAP that the engine does
+not model at all (no move cap anywhere in engine/src).
+
 ## SESSION 2026-08-23/24 — READ THIS FIRST
 
 ### Engine: v19.8.2 -> v19.8.9, ALL PUSHED (origin/main `565150b`, 383 tests)
