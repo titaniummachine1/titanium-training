@@ -134,13 +134,22 @@ def _opening_prefix_index(cfg: RuntimeConfig):
         return _PREFIX_INDEX
     try:
         from opening_prefix_index import OpeningPrefixIndex
-    except ImportError:
+    except ImportError as exc:
         # Sibling module (training/opening_prefix_index.py + its own
         # db_import.py/titanium_training dependency) isn't deployed on every
         # host that runs this worker (e.g. Oracle only ships oracle_game_factory/).
         # Opening exploration is a training-diversity nicety, not required for
         # game generation - degrade to "no index" exactly like the missing-DB
         # case below, instead of crashing every single game on hosts without it.
+        #
+        # But SAY SO. Silently degrading here means temperature never applies to
+        # known prefixes, so every worker walks the same line and the corpus
+        # stops widening -- which is exactly the state it is in: 7 root moves,
+        # two lines 99.6% of all games. A diversity feature that quietly does
+        # nothing is worse than one that is off on purpose.
+        print(f"  OPENING EXPLORATION OFF: opening_prefix_index import failed "
+              f"({exc}). Generation will NOT apply DAG temperature and every "
+              f"worker will replay the same lines.", flush=True)
         return None
 
     for candidate in (
@@ -149,7 +158,16 @@ def _opening_prefix_index(cfg: RuntimeConfig):
     ):
         if candidate.is_file():
             _PREFIX_INDEX = OpeningPrefixIndex(candidate)
+            print(f"  opening exploration ON: DAG prefix index {candidate} "
+                  f"({candidate.stat().st_size / 1e6:.1f} MB)", flush=True)
             return _PREFIX_INDEX
+    print("  OPENING EXPLORATION OFF: no opening_prefix_index.db at "
+          + " or ".join(str(c) for c in (
+              cfg.data_dir / "canonical" / "opening_prefix_index.db",
+              Path("/opt/titanium-game-factory/canonical/opening_prefix_index.db")))
+          + ". Generation falls back to a fixed ply window that IGNORES the DAG,"
+            " so temperature never steers toward under-visited branches.",
+          flush=True)
     return None
 
 
