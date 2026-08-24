@@ -5,6 +5,48 @@ commit hash.** A number without those is a rumour.
 
 ---
 
+## 2026-08-24 — ABLATION: the ARENA DATA is the culprit, not the blend
+
+| field | value |
+|---|---|
+| A | candidate on the same corpus, `_outcome` ONLY (blend removed), WITH arena data |
+| B | seed `acbcf9d6c5de`; engine `v19.8.9`, identical both sides |
+| games | 1000, 10,000 nodes, resumed 0, errors 0 |
+| result | **211 W – 789 L – 0 D**, score **0.2110**, lb95 **0.1868** |
+| approx Elo | **-229.1** (lb95 -255.5) |
+
+    -61.4    outcome-only, NO arena data
+   -220.9    arena data + lam=0.25 search blend
+   -229.1    arena data alone, blend removed      <- this run
+
+**Attribution, and it corrects the previous entry.** Arena-vs-no-arena is ~168
+Elo. Blend-vs-no-blend is +8.2 Elo, inside noise. The earlier entry blamed the
+blend for 160 Elo and reverted it on that basis; that was WRONG. The blend was
+roughly neutral and the 726,517 Claustrophobia arena outcomes carry the whole
+regression.
+
+The blend default stays reverted anyway -- `barrier-race` independently measured
+OUTCOME beating SEARCH25/SEARCH50, so `_outcome` is still the defensible default.
+But it was not the cause here, and the note in
+`--allow-source-suffix` overstates the case; read this entry with it.
+
+**Likely mechanism: distribution shift.** Those positions are 14.8% of the
+corpus and come from a DIFFERENT engine's games. Claustrophobia is the stronger
+player, but its games visit positions Titanium's search never reaches, so the
+net spends capacity on a distribution it is never asked about while the ranking
+it needs in its OWN positions degrades. "Stronger teacher" is not automatically
+"better training data".
+
+**Not a plumbing failure.** Verified before training: cache 4,799,882 rows, all
+four sidecars consistent, 100% of vectors reused, LABELLED-BUT-NO-POSITION-ROW
+0, accounting closing exactly, targets 23.7% extreme vs a 46.0% baseline. The
+repair was correct; the data choice was not. Do not undo the repair.
+
+**Next:** measure position overlap before adding foreign-engine data again --
+what fraction of those positions does Titanium's own search actually reach?
+
+---
+
 ## 2026-08-23 — arena teacher + search blend: -220.9 Elo, STRONGLY NEGATIVE
 
 | field | value |
@@ -274,3 +316,64 @@ Removal merged at 51a93d9 and separately gated NEUTRAL (3000 nodes 0.5140,
 what removing never-executed code looks like). `research::wall_ignore_*` keeps
 the module and every test; the hygiene guard now covers it alongside the
 tablebase.
+
+## 2026-08-24 — Skip-ahead iterative deepening: the cost side, measured
+
+Backlog item 6 said "MEASURE FIRST" and estimated, from an assumed b_eff of
+2.94, that the shallow iterations cost ~26% of a depth-13 search. That estimate
+is wrong, and wrong in the direction that makes the idea MORE attractive.
+
+Measured on `titanium-v19.8.9`, 1 thread, `TITANIUM_PONDERING=0`, `go nodes
+8000000`, six positions across phases. The engine emits `depthLog` with
+`marginalNodes` per iteration in session mode, so this needs no code change and
+no clock -- node counts, so a loaded box cannot contaminate it. Raw data:
+`research/id_skipahead/id_skipahead_cost.json`.
+
+    b_eff (median marginal[d]/marginal[d-1])   1.53 - 2.81   (NOT 2.94)
+    nodes below the final iteration            ~48% median   (NOT 26%)
+
+So ID-to-D costs ~1.92x its own final iteration. **A direct depth-D search may
+be up to 1.92x more expensive than a warm final iteration and still break even.**
+The bar the backlog implied was 1.35x.
+
+Cost of KEEPING iterations 1..k before jumping, as % of full ID-to-D nodes:
+
+    keep 1..6    0.15%       keep 1..10   17.40%
+    keep 1..7    0.59%       keep 1..11    4.25%
+    keep 1..8    1.18%       keep 1..12   11.11%
+    keep 1..9    7.75%
+
+The insurance ID provides -- anytime move, time feedback, aspiration seed, best
+move stability -- costs **1.2% of the node budget up to depth 8**. That is the
+threshold, and it is EARLIER than the depth 10-13 intuition this came from:
+jumping at 10 instead of 8 forfeits ~16 points of the available saving.
+
+Variance is large and phase-dependent, so a fixed threshold is the wrong design:
+`late_fewwalls` keeps 92.85% at k=10 (its last iteration was cheap -- a race
+proof terminated it early) while `midgame_wally` keeps 1.34%. b_eff at d>=8 is
+4.71 (`walls_early`) and 4.80 (`late_fewwalls`) versus 1.53 (`midgame_race`).
+
+STILL UNMEASURED, and it decides the whole idea: what a direct depth-D search
+costs from a TT warmed only to depth 8. That needs a start-depth override, which
+no env var provides and `strength_integrity::audit` would refuse -- so it needs
+a measurement-only build that is never merged. Not started: three jobs are
+already running on this box (Rule 8).
+
+Incidental, found while doing this:
+
+  * `print_usage` still advertises `genmove`, `lmr`, and `session --engine`.
+    None of them dispatch any more -- `main.rs` has no `"genmove"` arm, so every
+    documented invocation prints usage and exits 0. The live interface is
+    `uci` / `session`.
+  * All four pinned binaries report `engineCommit` = the PREVIOUS version's
+    commit plus `-dirty`; `titanium-v19.8.9.exe` says `0e3825d-dirty`, and
+    0e3825d is v19.8.8. They were built before their own fix was committed.
+    Verified behaviourally instead, on the illegal-wall repro line:
+
+        v19.8.6  bestmove c2v   <- the ILLEGAL wall
+        v19.8.7  bestmove e2    <- emit guard fires, falls back to a pawn move
+        v19.8.8  bestmove e2    <- same
+        v19.8.9  bestmove f4h   <- root cause fixed, plays a real wall
+
+    All four differ, so Rule 4 holds, but the commit stamps cannot be trusted to
+    show it.
