@@ -156,6 +156,8 @@ def main() -> int:
     ap.add_argument("--encode-workers", type=int, default=2)
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--model", type=Path, default=None,
+                    help="ONNX model path (default: worker's native_runtime default)")
     args = ap.parse_args()
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -193,12 +195,15 @@ def main() -> int:
     if not todo:
         return 0
 
+    cmd = ["node", str(WORKER), "--backend", args.backend,
+           "--device-id", str(args.device_id),
+           "--model-batch", str(args.model_batch),
+           "--encode-workers", str(args.encode_workers),
+           "--policy-top", str(args.policy_top)]
+    if args.model:
+        cmd += ["--model", str(args.model)]
     proc = subprocess.Popen(
-        ["node", str(WORKER), "--backend", args.backend,
-         "--device-id", str(args.device_id),
-         "--model-batch", str(args.model_batch),
-         "--encode-workers", str(args.encode_workers),
-         "--policy-top", str(args.policy_top)],
+        cmd,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         cwd=str(_REPO), text=True, encoding="utf-8", bufsize=1,
     )
