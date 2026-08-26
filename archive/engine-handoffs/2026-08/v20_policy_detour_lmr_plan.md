@@ -35,6 +35,28 @@
    - **Result: 10 W – 0 D – 10 L for baseline, score 0.500, Wilson LB 0.299.**
    - The 10 k champion head is already even with the existing baseline in a small sample.
 
+5. **Policy precision measurement (`measure_policy_head.py`).**
+   - Added a stand-alone script that reports top-k accuracy, mean reciprocal rank, search-policy loss (`1/p(target-best)`), and thresholded accuracy over the target's legal moves only.
+   - On the champion's 10 k labels:
+     - **champion-10k head:** top1 47.6 %, mean rank 5.33, MRR 0.636, SPL 28.5, top1% threshold 91 %, top10% threshold 73 %.
+     - **baseline head (same labels):** top1 22.5 %, mean rank 11.37, MRR 0.459, SPL 38.3, top1% threshold 84 %.
+     - The champion head is much better at predicting the champion's moves; the 10 k head is genuinely closer to the champion distribution.
+   - On a 10 k sample of the baseline's v1 labels:
+     - **baseline head:** top1 49.3 %, mean rank 4.15, MRR 0.656, SPL 14.6, top1% threshold 98 %.
+     - The champion head would likely do worse on v1 labels because they are a different teacher; this is expected.
+
+## New research ideas (2026-08-26)
+
+1. **Final sprint / partial search.** Near the end of the time budget, do one final deep search (e.g. depth 18-20) that only searches the top move(s) from the current partial result, skipping the rest of the tail. Measure whether this improves the quality of the final move compared with a uniform reduction across all moves. This is an extension/partial-search strategy, not a full re-search.
+2. **Perfect LMR measurement.** For a labelled set of positions, compare:
+   - Full search (no LMR, time/depth permitting) to get the "true" best move.
+   - Search with the current detour LMR curve.
+   - Search with no reductions on the tail.
+   Quantify how often the LMR-induced best move differs and how many nodes are saved. The goal is a reduction curve that is as deep as possible on the tail without changing the best move.
+3. **Detour LMR tuning.** Make the detour LMR curve runtime-tweakable (scale and max), sweep several values over small 20-game matches, and fit a curve that does not lose strength.
+4. **Tiny LMR head.** A separate 1-hidden-layer network that predicts, for each move `(move_index, detour_bucket, depth, root_eval_margin, side)`, a conservative maximum safe reduction. Train it from self-play pairs where a reduction is "safe" if a full-depth re-search does not change the best move. The head is only used for LMR, not for ordering.
+5. **Policy precision at the top.** Report top-1%, top-5%, top-10% policy accuracy, mean reciprocal rank, and NDCG against the champion distribution. This tells us whether the ordering net is placing good moves at the very top of the list.
+
 ## Remaining work
 
 1. **Scale the champion relabel.** 10 k labels is too few; the head reached 48.2 % top-1 / 5.11 mean rank vs the baseline 49.0 % top-1 / 4.26 mean rank, yet still tied in play. Run the full 1.4 M cache through the champion `.pt` (or a larger sample, e.g. 200 k–500 k) and retrain. The bottleneck is CPU inference at ~17 pos/s; use `--backend directml` if a discrete GPU is available, or let the CPU run overnight.
