@@ -57,10 +57,30 @@
 4. **Tiny LMR head.** A separate 1-hidden-layer network that predicts, for each move `(move_index, detour_bucket, depth, root_eval_margin, side)`, a conservative maximum safe reduction. Train it from self-play pairs where a reduction is "safe" if a full-depth re-search does not change the best move. The head is only used for LMR, not for ordering.
 5. **Policy precision at the top.** Report top-1%, top-5%, top-10% policy accuracy, mean reciprocal rank, and NDCG against the champion distribution. This tells us whether the ordering net is placing good moves at the very top of the list.
 
+## Measured since 2026-08-26
+
+6. **LMR sweep at fixed time (50 ms and 500 ms).**
+   - The production `DETOUR_EXTRA_REDUCTION_MAX = 4` is the best setting at 500 ms:
+     - LMR4 vs LMR0: 56-44, score 0.560, LB 0.462 (100 games, 500 ms).
+     - LMR4 vs LMR2: 58-42, score 0.580, LB 0.482 (100 games, 500 ms).
+   - At 50 ms the smaller cap wins:
+     - LMR4 vs LMR0: 56-44, score 0.560, LB 0.462.
+     - LMR4 vs LMR2: 47-52, score 0.475, LB 0.379.
+     - LMR2 vs LMR0: 53-47, score 0.530, LB 0.433.
+   - Dynamic caps based on `child_depth_full` or `depth` did not beat the constant. The data says a time-aware cap would need the original budget, which the LMR planner does not currently receive.
+
+7. **Baseline vs champion-10k play (100 games each).**
+   - 50 ms: baseline 51-48, score 0.520, LB 0.423 (baseline slightly ahead, inside noise).
+   - 500 ms: champion 55-43, score 0.561, LB 0.345; second 100-game run: champion 54-45, score 0.545, LB 0.360. The champion head scales with longer search; the baseline is more accurate at very short times.
+
+8. **Champion relabel pipeline is running.**
+   - `tmp/pipeline_champion_full.py` was created to chain: full cache DB → relabel 1.41 M positions with `champion_3a2d6d70_dyn.onnx` (CPU) → pack targets → train h=64 linear policy head → build engine → 200-game 500 ms gate vs baseline.
+   - Initial CPU throughput was 17 pos/s (22 h ETA). Added `--threads` to `champion_relabel.py`; with 8 ONNX intra-op threads it now runs at 46 pos/s (8.5 h ETA). This is now committed.
+
 ## Remaining work
 
-1. **Scale the champion relabel.** 10 k labels is too few; the head reached 48.2 % top-1 / 5.11 mean rank vs the baseline 49.0 % top-1 / 4.26 mean rank, yet still tied in play. Run the full 1.4 M cache through the champion `.pt` (or a larger sample, e.g. 200 k–500 k) and retrain. The bottleneck is CPU inference at ~17 pos/s; use `--backend directml` if a discrete GPU is available, or let the CPU run overnight.
-2. **Re-run the match** with the full-champion head against the baseline and the 100-game gate vs `main`.
-3. **Investigate the root cause of the stale detour-table failure.** The fallback masks it but should not be necessary; a legal node with up-to-date distance layers must produce a dense table. Add a failing unit test that reproduces the `search_impl.rs:6459` panic before the fallback, then remove the fallback once the bug is fixed.
-4. **Calibrate `POLICY_REJECT_LOGIT_GAP`.** Current rule is `ln(4)`; measure a softmax-mass / top-k stop on a validation set.
-5. **Consider an LMR-only tiny net** only if the hand-tuned detour curve does not win after the champion head is fixed.
+1. **Wait for the full champion pipeline to finish and report the 200-game 500 ms gate.**
+2. **Investigate the root cause of the stale detour-table failure.** The fallback masks it but should not be necessary; a legal node with up-to-date distance layers must produce a dense table. Add a failing unit test that reproduces the `search_impl.rs:6459` panic before the fallback, then remove the fallback once the bug is fixed.
+3. **Calibrate `POLICY_REJECT_LOGIT_GAP`.** Current rule is `ln(4)`; measure a softmax-mass / top-k stop on a validation set.
+4. **Consider an LMR-only tiny net** only if the hand-tuned detour curve does not win after the champion head is fixed.
+5. **If the full champion still does not clear Wilson LB > 0.5 at 500 ms,** scale the feature cache (re-featurize more games), regenerate champion labels, and retrain.
