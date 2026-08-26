@@ -154,6 +154,8 @@ def main() -> int:
     ap.add_argument("--device-id", type=int, default=1)
     ap.add_argument("--model-batch", type=int, default=256)
     ap.add_argument("--encode-workers", type=int, default=2)
+    ap.add_argument("--threads", type=int, default=8,
+                    help="ONNX intra-op threads for CPU backend")
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--model", type=Path, default=None,
@@ -198,6 +200,7 @@ def main() -> int:
     cmd = ["node", str(WORKER), "--backend", args.backend,
            "--device-id", str(args.device_id),
            "--model-batch", str(args.model_batch),
+           "--threads", str(args.threads),
            "--encode-workers", str(args.encode_workers),
            "--policy-top", str(args.policy_top)]
     if args.model:
