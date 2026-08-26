@@ -157,6 +157,7 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=8,
                     help="ONNX intra-op threads for CPU backend")
     ap.add_argument("--batch", type=int, default=2048)
+    ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--model", type=Path, default=None,
                     help="ONNX model path (default: worker's native_runtime default)")
@@ -175,8 +176,8 @@ def main() -> int:
 
     con = sqlite3.connect(f"file:{args.labels_db.as_posix()}?mode=ro", uri=True)
     q = "SELECT position_key, packed_state FROM teacher_positions"
-    if args.limit:
-        q += f" LIMIT {args.limit}"
+    if args.offset or args.limit:
+        q += f" LIMIT {args.limit} OFFSET {args.offset}"
     todo = []
     bad = 0
     for pkey, packed in con.execute(q):
