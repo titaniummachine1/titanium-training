@@ -46,6 +46,7 @@ if str(_TRAINING) not in sys.path:
     sys.path.insert(0, str(_TRAINING))
 
 from engine_session import EngineSession  # noqa: E402
+import proc_mem  # noqa: E402
 
 
 def check_winner(moves: list[str]) -> int | None:
@@ -80,6 +81,7 @@ VALID_TERMINATIONS = frozenset({"goal", "time", "ply_cap"})
 STALL_GRACE_MS = 2000.0
 FATAL_TERMINATIONS = frozenset({"engine_dead", "sync_failed", "no_move", "engine_crash"})
 MAX_INVALID_ATTEMPTS_PER_GAME = 3
+_STATUS_WRITE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,9 @@ class MatchConfig:
     # When set, every ply uses `go FIXED` (seconds). Clock losses are disabled;
     # games end by goal or max_plies. Use for fixed-movetime SPRT gates.
     fixed_movetime_sec: float | None = None
+    # When set, every ply uses `go nodes FIXED`. This is deterministic across
+    # machines and is preferred for evaluator A/B gates.
+    fixed_nodes: int | None = None
 
 
 def utc_now() -> str:
@@ -319,7 +324,7 @@ def play_clock_game(
         sess = sess_a if side_a else sess_b
         tag = "A" if side_a else "B"
 
-        if cfg.fixed_movetime_sec is None and clock_ms[tag] <= 0.0:
+        if cfg.fixed_movetime_sec is None and cfg.fixed_nodes is None and clock_ms[tag] <= 0.0:
             return (
                 "B" if side_a else "A",
                 len(moves),
@@ -349,8 +354,11 @@ def play_clock_game(
 
         remaining_ms = clock_ms[tag]
         use_tm = cfg.tm_sched_a if side_a else cfg.tm_sched_b
+        mem_before = proc_mem.sample(sess.pid)
         t0 = time.perf_counter()
-        if cfg.fixed_movetime_sec is not None:
+        if cfg.fixed_nodes is not None:
+            detailed = sess.go_nodes_detailed(cfg.fixed_nodes)
+        elif cfg.fixed_movetime_sec is not None:
             detailed = sess.go_detailed(cfg.fixed_movetime_sec)
         elif use_tm:
             detailed = sess.go_remaining_detailed(
@@ -361,7 +369,8 @@ def play_clock_game(
             move_sec = max(0.001, remaining_ms / 1000.0 / 20.0)
             detailed = sess.go_detailed(move_sec)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if cfg.fixed_movetime_sec is None:
+        mem_after = proc_mem.sample(sess.pid)
+        if cfg.fixed_movetime_sec is None and cfg.fixed_nodes is None:
             clock_ms[tag] = max(
                 0.0,
                 remaining_ms - elapsed_ms + cfg.increment_sec * 1000.0,
@@ -374,7 +383,22 @@ def play_clock_game(
         planned_ms = info.get("allocatedHardMs")
         if not isinstance(planned_ms, (int, float)) or planned_ms <= 0:
             planned_ms = remaining_ms
-        if elapsed_ms > planned_ms + STALL_GRACE_MS:
+        # A dead process is a crash, not a stall. Distinguishing them matters:
+        # a stall is the machine's fault and the game is simply replayed, a
+        # crash is the engine's fault and we want the panic text.
+        exit_code = sess.exit_code
+        if exit_code is not None or (
+            cfg.fixed_nodes is None and elapsed_ms > planned_ms + STALL_GRACE_MS
+        ):
+            crashed = exit_code is not None
+            err_tail = sess.stderr_tail() if crashed else []
+            if crashed:
+                sep = "\n    "
+                body = sep.join(err_tail[-12:] or ["<no stderr captured>"])
+                print(
+                    f"  ENGINE CRASH side={tag} ply={ply} exit={exit_code}{sep}{body}",
+                    flush=True,
+                )
             ply_log.append({
                 "ply": ply,
                 "side": tag,
@@ -383,13 +407,31 @@ def play_clock_game(
                 "planned_ms": round(float(planned_ms), 3),
                 "overrun_ms": round(elapsed_ms - float(planned_ms), 3),
                 "clock_ms_before": round(remaining_ms, 3),
+                "rss_mb": mem_after.get("rss_mb"),
+                "commit_mb": mem_after.get("commit_mb"),
+                "page_faults": (
+                    mem_after.get("page_faults", 0) - mem_before.get("page_faults", 0)
+                    if mem_before.get("page_faults") is not None
+                    and mem_after.get("page_faults") is not None
+                    else None
+                ),
+                "commit_delta_mb": (
+                    round(mem_after["commit_mb"] - mem_before["commit_mb"], 1)
+                    if mem_before.get("commit_mb") is not None
+                    and mem_after.get("commit_mb") is not None
+                    else None
+                ),
+                "sys_free_mb": proc_mem.sys_free_mb(),
                 "stall": True,
+                "crashed": crashed,
+                "exit_code": exit_code,
+                "stderr_tail": err_tail,
             })
             return (
                 "draw",
                 len(moves),
                 {k: v / 1000.0 for k, v in clock_ms.items()},
-                "engine_stall",
+                "engine_crash" if crashed else "engine_stall",
                 moves,
                 ply_log,
             )
@@ -414,6 +456,24 @@ def play_clock_game(
             "qbr_lmr_reduced_fail_high": info.get("qbrLmrReducedFailHigh"),
             "stopped_by": info.get("stoppedBy"),
             "allocated_hard_ms": info.get("allocatedHardMs"),
+            "rss_mb": mem_after.get("rss_mb"),
+            "commit_mb": mem_after.get("commit_mb"),
+            "peak_rss_mb": mem_after.get("peak_rss_mb"),
+            # Per-move fault delta. Search itself faults very little once warm;
+            # a spike here means the move was waiting on the pagefile.
+            "page_faults": (
+                mem_after.get("page_faults", 0) - mem_before.get("page_faults", 0)
+                if mem_before.get("page_faults") is not None
+                and mem_after.get("page_faults") is not None
+                else None
+            ),
+            "commit_delta_mb": (
+                round(mem_after["commit_mb"] - mem_before["commit_mb"], 1)
+                if mem_before.get("commit_mb") is not None
+                and mem_after.get("commit_mb") is not None
+                else None
+            ),
+            "sys_free_mb": proc_mem.sys_free_mb(),
             "planned_ms": planned_ms,
             "overrun_ms": round(elapsed_ms - float(planned_ms), 3),
             "allocated_soft_ms": info.get("allocatedSoftMs"),
@@ -618,6 +678,7 @@ class MatchState:
                 "clock_sec": self.cfg.clock_sec,
                 "increment_sec": self.cfg.increment_sec,
                 "fixed_movetime_sec": self.cfg.fixed_movetime_sec,
+                "fixed_nodes": self.cfg.fixed_nodes,
                 "workers": self.cfg.workers,
                 "shard": {
                     "count": self.cfg.shard_count,
@@ -636,18 +697,25 @@ class MatchState:
 def write_status(cfg: MatchConfig, state: MatchState) -> None:
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
     path = cfg.out_dir / "status.json"
+    # Build the snapshot before taking the lock so worker (state.lock -> status)
+    # and main thread (state.lock -> status) use the same order and cannot deadlock.
+    snapshot = json.dumps(state.snapshot(), indent=2)
     # Every worker may publish status concurrently. A shared `status.tmp`
     # races on Windows (`replace` can see another thread's open/moved file).
-    tmp = path.with_name(f"status.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(state.snapshot(), indent=2), encoding="utf-8")
-    for attempt in range(5):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.01 * (attempt + 1))
+    with _STATUS_WRITE_LOCK:
+        tmp = path.with_name(f"status.{threading.get_ident()}.tmp")
+        tmp.write_text(snapshot, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    # Status is advisory; do not abort the whole gate for a
+                    # transient Windows rename race.
+                    print(f"warning: could not write status {path}: PermissionError", flush=True)
+                    return
+                time.sleep(0.01 * (attempt + 1))
 
 
 def append_jsonl(cfg: MatchConfig, row: dict[str, Any]) -> None:
@@ -764,6 +832,7 @@ def worker_loop(
                 threads=cfg.engine_threads,
                 engine_bin=cfg.engine_bin_a,
                 pondering=cfg.pondering_a,
+                extra_env=cfg.env_a,
             ),
             EngineSession(
                 cfg.engine_b,
@@ -771,6 +840,7 @@ def worker_loop(
                 threads=cfg.engine_threads,
                 engine_bin=cfg.engine_bin_b,
                 pondering=cfg.pondering_b,
+                extra_env=cfg.env_b,
             ),
         )
 
@@ -789,16 +859,20 @@ def worker_loop(
                 work.task_done()
                 break
             game_committed = False
-            # Recycle whichever side is configured to start cold. A side that is
-            # not respawned carries its transposition table and history into the
-            # next game.
-            if cfg.respawn in ("both", "a"):
-                sess_a.close()
-                sess_a = spawn_engine_a()
-            if cfg.respawn in ("both", "b"):
-                sess_b.close()
-                sess_b = spawn_engine_b()
             try:
+                if cfg.respawn == "reset":
+                    if not sess_a.reset() or not sess_b.reset():
+                        raise RuntimeError("session reset failed")
+                else:
+                    # Recycle whichever side is configured to start cold. A side that is
+                    # not respawned carries its transposition table and history into the
+                    # next game.
+                    if cfg.respawn in ("both", "a"):
+                        sess_a.close()
+                        sess_a = spawn_engine_a()
+                    if cfg.respawn in ("both", "b"):
+                        sess_b.close()
+                        sess_b = spawn_engine_b()
                 pair_idx = game_idx // 2
                 a_is_p0 = (game_idx % 2) == 0
                 with openings_lock:
@@ -1047,9 +1121,9 @@ def parse_args() -> MatchConfig:
     ap.add_argument("--ponder-b", action="store_true", help="Enable pondering for engine B")
     ap.add_argument(
         "--respawn",
-        choices=("both", "none", "a", "b"),
+        choices=("both", "none", "a", "b", "reset"),
         default="both",
-        help="which side restarts fresh each game (engines keep their TT/history while alive)",
+        help="which side restarts fresh each game, or reset both sessions in place",
     )
     ap.add_argument("--increment-sec", type=float, default=0.0, help="Increment credited after each move")
     ap.add_argument(
@@ -1057,6 +1131,12 @@ def parse_args() -> MatchConfig:
         type=float,
         default=None,
         help="Fixed go TIME_SEC per ply (e.g. 0.05). Disables sudden-death clock losses.",
+    )
+    ap.add_argument(
+        "--fixed-nodes",
+        type=int,
+        default=None,
+        help="Fixed go nodes per ply. Disables clocks and is deterministic across machines.",
     )
     ap.add_argument(
         "--resume-from",
@@ -1082,8 +1162,14 @@ def parse_args() -> MatchConfig:
         ap.error("--increment-sec must be non-negative")
     if args.fixed_movetime_sec is not None and args.fixed_movetime_sec <= 0:
         ap.error("--fixed-movetime-sec must be positive")
+    if args.fixed_nodes is not None and args.fixed_nodes <= 0:
+        ap.error("--fixed-nodes must be positive")
+    if args.fixed_movetime_sec is not None and args.fixed_nodes is not None:
+        ap.error("--fixed-movetime-sec and --fixed-nodes are mutually exclusive")
     if args.fixed_movetime_sec is not None and (args.tm_sched_a or args.tm_sched_b):
         ap.error("--fixed-movetime-sec is incompatible with --tm-sched-*")
+    if args.fixed_nodes is not None and (args.tm_sched_a or args.tm_sched_b):
+        ap.error("--fixed-nodes is incompatible with --tm-sched-*")
     return MatchConfig(
         engine_a=args.engine_a,
         engine_b=args.engine_b,
@@ -1118,6 +1204,7 @@ def parse_args() -> MatchConfig:
         respawn=args.respawn,
         increment_sec=args.increment_sec,
         fixed_movetime_sec=args.fixed_movetime_sec,
+        fixed_nodes=args.fixed_nodes,
     )
 
 
@@ -1172,7 +1259,7 @@ def main() -> int:
         f"this_shard={len(all_shard_games)}  resumed={len(resumed_rows)}  "
         f"remaining={len(shard_games)}  workers={cfg.workers}  "
         f"clock={cfg.clock_sec}s/side/game  inc={cfg.increment_sec}s  "
-        f"fixed_movetime={cfg.fixed_movetime_sec}  engines={engine_bins}",
+        f"fixed_movetime={cfg.fixed_movetime_sec}  fixed_nodes={cfg.fixed_nodes}  engines={engine_bins}",
         flush=True,
     )
     write_status(cfg, state)
